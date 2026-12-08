@@ -14,7 +14,8 @@ BASE = "https://wikihub.stg.ideaflow.page:9026"
 ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
 READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
         "api.get_wiki", "api.list_pages", "api.read_page", "static"}
-WRITE = {"api.create_wiki", "api.create_page", "api.replace_page"}
+WRITE = {"api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
+         "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
 
 
 def install_staging(app):
@@ -71,7 +72,7 @@ def install_staging(app):
             return redirect(BASE+"/auth/ideaflow")
         if endpoint.startswith("wiki_stage.") or (endpoint in READ and request.method in ("GET","HEAD")):
             return None
-        if endpoint in WRITE and request.method in ("POST","PUT"):
+        if WRITE.get(endpoint) == request.method:
             if request.headers.get("Origin") != BASE or not request.is_json:
                 abort(403)
             return None
