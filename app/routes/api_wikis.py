@@ -250,7 +250,7 @@ def rename_wiki(owner, slug):
             return {"error": "conflict", "message": f"Slug '{new_slug}' is reserved by another wiki's redirect"}, 409
 
     old_slug = wiki.slug
-    repos_dir = repo_directory()
+    repos_dir = repo_directory(owner_user.username)
     safe_user = "".join(c for c in owner_user.username if c.isalnum() or c in "-_")
 
     # rename git repos on disk

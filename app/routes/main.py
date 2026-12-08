@@ -201,7 +201,7 @@ def delete_account_api():
     wikis = Wiki.query.filter_by(owner_id=user_id).all()
     for wiki in wikis:
         delete_wiki_repos(username, wiki.slug)
-    user_dir = os.path.join(repo_directory(), username)
+    user_dir = os.path.join(repo_directory(username), username)
     if os.path.isdir(user_dir):
         shutil.rmtree(user_dir)
 

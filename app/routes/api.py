@@ -1,3 +1,4 @@
+from app.postgres_git import repo_directory
 import json
 import re
 import os
@@ -404,6 +405,8 @@ def update_account():
             user.email = new_email
 
     if user.username != old_username:
+        repo_directory(old_username)
+        repo_directory(user.username)
         old_repo_root = os.path.dirname(_repo_path(old_username, "placeholder"))
         new_repo_root = os.path.dirname(_repo_path(user.username, "placeholder"))
         if os.path.isdir(old_repo_root):

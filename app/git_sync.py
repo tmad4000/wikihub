@@ -32,11 +32,10 @@ _AUTHOR_ENV = {
 
 
 def _repo_path(username, slug, public=False):
-    repos_dir = repo_directory()
     safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
     safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
     suffix = "-public" if public else ""
-    return os.path.join(repos_dir, safe_user, f"{safe_slug}{suffix}.git")
+    return os.path.join(repo_directory(safe_user, safe_slug+suffix), safe_user, f"{safe_slug}{suffix}.git")
 
 
 def _git(repo_path, *args, env=None, input=None):

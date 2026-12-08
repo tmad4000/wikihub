@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import zlib
 
 from flask import current_app, g, has_request_context, request
 from flask_sqlalchemy.session import Session
@@ -18,8 +19,9 @@ class WikiSession(Session):
         return super().get_bind(mapper=mapper, clause=clause, bind=bind, **kwargs)
 
 
-def repo_directory():
+def repo_directory(owner=None, name=None):
     if has_request_context() and getattr(g, "wiki_checkout", None) is not None:
+        restore(g.wiki_connection, g.wiki_checkout.name, owner, name)
         return g.wiki_checkout.name
     return current_app.config["REPOS_DIR"]
 
@@ -39,25 +41,57 @@ def tree_path(root, owner, name):
     return Path(root) / check_name(owner) / (check_name(name) + ".git")
 
 
-def restore(conn, root):
-    repos = conn.execute(text("SELECT owner_name,repository,head_ref,refs FROM git_repositories ORDER BY owner_name,repository"))
+def restore(conn, root, owner, name):
+    # An ordinary page touches one bare repository. Account renames and deletions
+    # request an owner's full directory before enumerating it.
+    if owner is not None and name is not None and (owner,name) in g.wiki_loaded:
+        return
+    clauses, params = [], {}
+    if owner is not None:
+        clauses.append("owner_name=:owner")
+        params["owner"] = owner
+    if name is not None:
+        clauses.append("repository=:name")
+        params["name"] = name
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    repos = conn.execute(text("SELECT owner_name,repository,head_ref,refs FROM git_repositories" + where),params)
+    if owner is not None and name is not None:
+        # A missing repo is also resolved for this transaction.
+        queried = (owner,name)
+    else:
+        queried = None
     for owner, name, head, refs in repos:
+        key = (owner,name)
+        if key in g.wiki_loaded:
+            continue
+        g.wiki_loaded.add(key)
+        g.wiki_original_refs[key] = (head,refs)
         directory = tree_path(root, owner, name)
         directory.mkdir(parents=True)
         git(directory, "init", "--bare", "--quiet")
         objects = conn.execute(text("SELECT oid,kind,bytes FROM git_objects WHERE owner_name=:owner AND repository=:name"),
                                {"owner": owner, "name": name})
         for oid, kind, data in objects:
-            if git(directory, "hash-object", "-w", "-t", kind, "--stdin", data=bytes(data)).decode().strip() != oid:
+            if kind not in ("blob","tree","commit","tag"):
+                raise ValueError("Unknown Git object type")
+            # A loose Git object stores the compressed type, length and bytes.
+            # Verify the content address before using it as a filesystem path.
+            raw = kind.encode("ascii") + b" " + str(len(data)).encode("ascii") + b"\0" + bytes(data)
+            if hashlib.sha1(raw).hexdigest() != oid:
                 raise ValueError("Git object differs from PostgreSQL")
+            path = directory / "objects" / oid[:2] / oid[2:]
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(zlib.compress(raw, 1))
         for ref, oid in refs.items():
             git(directory, "check-ref-format", ref)
             git(directory, "update-ref", ref, oid)
         git(directory, "check-ref-format", head)
         git(directory, "symbolic-ref", "HEAD", head)
+    if queried is not None:
+        g.wiki_loaded.add(queried)
 
 
-def persist(conn, root):
+def persist(conn, root, original_refs):
     import json
     present = set()
     for folder in sorted(Path(root).glob("*/*.git")):
@@ -67,6 +101,8 @@ def persist(conn, root):
         present.add((owner, name))
         head = git(folder, "symbolic-ref", "HEAD").decode().strip()
         refs = dict(line.split(" ", 1) for line in git(folder, "for-each-ref", "--format=%(refname) %(objectname)").decode().splitlines())
+        if original_refs.get((owner,name)) == (head,refs):
+            continue
         args = {"owner": owner, "name": name, "head": head, "refs": json.dumps(refs)}
         conn.execute(text("""INSERT INTO git_repositories VALUES(:owner,:name,:head,CAST(:refs AS jsonb))
             ON CONFLICT(owner_name,repository) DO UPDATE SET head_ref=excluded.head_ref,refs=excluded.refs"""), args)
@@ -86,7 +122,7 @@ def persist(conn, root):
                          {**args, "oid": oid, "kind": kind, "data": data})
         for oid in known-set(reachable):
             conn.execute(text("DELETE FROM git_objects WHERE owner_name=:owner AND repository=:name AND oid=:oid"), {**args,"oid":oid})
-    for owner,name in conn.execute(text("SELECT owner_name,repository FROM git_repositories")).all():
+    for owner,name in original_refs:
         if (owner,name) not in present:
             conn.execute(text("DELETE FROM git_repositories WHERE owner_name=:owner AND repository=:name"), {"owner":owner,"name":name})
 
@@ -113,7 +149,8 @@ def install(app, db):
         else:
             conn.execute(text("SET TRANSACTION READ ONLY"))
         g.wiki_checkout = tempfile.TemporaryDirectory(prefix="wiki-request-")
-        restore(conn,g.wiki_checkout.name)
+        g.wiki_original_refs = {}
+        g.wiki_loaded = set()
 
     @app.after_request
     def finish_checkout(response):
@@ -122,7 +159,7 @@ def install(app, db):
             return response
         db.session.remove()
         if g.wiki_writing and response.status_code<400:
-            persist(g.wiki_connection,g.wiki_checkout.name)
+            persist(g.wiki_connection,g.wiki_checkout.name,g.wiki_original_refs)
             tx.commit()
         else:
             tx.rollback()
