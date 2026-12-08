@@ -31,6 +31,18 @@ from app.models import utcnow
 def setup():
     shutil.rmtree("/tmp/wikihub-test-repos", ignore_errors=True)
     app = create_app()
+    # Keep setup/inspection in its own ORM identity map. Each HTTP call gets
+    # the fresh app context that Flask gives a real WSGI request.
+    from flask import has_app_context
+    from flask.testing import FlaskClient
+    class RequestClient(FlaskClient):
+        def open(self, *args, **kwargs):
+            with self.application.app_context():
+                response = super().open(*args, **kwargs)
+            if has_app_context():
+                db.session.expire_all()
+            return response
+    app.test_client_class = RequestClient
     app.config["TESTING"] = True
     app.config["WTF_CSRF_ENABLED"] = False
     with app.app_context():
@@ -181,7 +193,9 @@ def test_binary_file_serving(client, api_key):
 
     # make wiki/** public so binary files are accessible — write ACL directly to git
     from app.git_sync import sync_page_to_repo
-    sync_page_to_repo("agent1", "media-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
+    from app.postgres_git import repository_transaction
+    with repository_transaction():
+        sync_page_to_repo("agent1", "media-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
 
     # add a page with an image embed
     r = client.post("/api/v1/wikis/agent1/media-wiki/pages", json={
@@ -203,37 +217,38 @@ def test_binary_file_serving(client, api_key):
     )
     from app.git_sync import _git_bytes, _git, _repo_path, _AUTHOR_ENV
     import tempfile
-    repo = _repo_path("agent1", "media-wiki")
-    idx = tempfile.mktemp(prefix="wikihub-test-bin-", suffix=".idx")
-    env = {"GIT_INDEX_FILE": idx}
-    try:
-        # read existing tree first
-        existing = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").strip().split("\n")
-        for f in existing:
-            if f:
-                blob_info = _git(repo, "ls-tree", "HEAD", f).strip().split()
-                if len(blob_info) >= 3:
-                    _git(repo, "update-index", "--add", "--cacheinfo", blob_info[0].split()[0] if ' ' in blob_info[0] else "100644", blob_info[2], f, env=env)
-        # add binary file
-        blob = _git_bytes(repo, "hash-object", "-w", "--stdin", input=png_data, env=env).strip().decode()
-        _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob, "wiki/test.png", env=env)
-        # add fake PDF
-        pdf_data = b"%PDF-1.4 fake pdf content for testing"
-        blob2 = _git_bytes(repo, "hash-object", "-w", "--stdin", input=pdf_data, env=env).strip().decode()
-        _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob2, "wiki/doc.pdf", env=env)
-        tree = _git(repo, "write-tree", env=env)
-        parent = _git(repo, "rev-parse", "HEAD")
-        commit = _git(repo, "commit-tree", tree, "-p", parent, "-m", "Add test binary files", env={**env, **_AUTHOR_ENV})
-        _git(repo, "update-ref", "refs/heads/main", commit)
-    finally:
-        if os.path.exists(idx):
-            os.unlink(idx)
+    with repository_transaction():
+        repo = _repo_path("agent1", "media-wiki")
+        idx = tempfile.mktemp(prefix="wikihub-test-bin-", suffix=".idx")
+        env = {"GIT_INDEX_FILE": idx}
+        try:
+            # read existing tree first
+            existing = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").strip().split("\n")
+            for f in existing:
+                if f:
+                    blob_info = _git(repo, "ls-tree", "HEAD", f).strip().split()
+                    if len(blob_info) >= 3:
+                        _git(repo, "update-index", "--add", "--cacheinfo", blob_info[0].split()[0] if ' ' in blob_info[0] else "100644", blob_info[2], f, env=env)
+            # add binary file
+            blob = _git_bytes(repo, "hash-object", "-w", "--stdin", input=png_data, env=env).strip().decode()
+            _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob, "wiki/test.png", env=env)
+            # add fake PDF
+            pdf_data = b"%PDF-1.4 fake pdf content for testing"
+            blob2 = _git_bytes(repo, "hash-object", "-w", "--stdin", input=pdf_data, env=env).strip().decode()
+            _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob2, "wiki/doc.pdf", env=env)
+            tree = _git(repo, "write-tree", env=env)
+            parent = _git(repo, "rev-parse", "HEAD")
+            commit = _git(repo, "commit-tree", tree, "-p", parent, "-m", "Add test binary files", env={**env, **_AUTHOR_ENV})
+            _git(repo, "update-ref", "refs/heads/main", commit)
+        finally:
+            if os.path.exists(idx):
+                os.unlink(idx)
 
-    # regenerate public mirror
-    from app.wiki_ops import load_acl_rules
-    from app.git_sync import regenerate_public_mirror
-    acl_rules = load_acl_rules("agent1", "media-wiki")
-    regenerate_public_mirror("agent1", "media-wiki", acl_rules)
+        # regenerate public mirror
+        from app.wiki_ops import load_acl_rules
+        from app.git_sync import regenerate_public_mirror
+        acl_rules = load_acl_rules("agent1", "media-wiki")
+        regenerate_public_mirror("agent1", "media-wiki", acl_rules)
 
     # serve image — should return PNG with correct content type
     r = client.get("/@agent1/media-wiki/wiki/test.png")
@@ -319,14 +334,15 @@ def test_binary_file_serving(client, api_key):
     # reset=True (share/ACL change/fork) would silently delete .txt/.png Page rows.
     from app.wiki_ops import index_repo_pages
     from app.models import Wiki, Page
-    wiki_obj = Wiki.query.filter_by(slug="media-wiki").first()
-    assert Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first() is not None
-    index_repo_pages("agent1", "media-wiki", wiki_obj, reset=True)
-    db.session.commit()
-    txt_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first()
-    assert txt_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
-    png_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/test.png").first()
-    assert png_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
+    with repository_transaction():
+        wiki_obj = Wiki.query.filter_by(slug="media-wiki").first()
+        assert Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first() is not None
+        index_repo_pages("agent1", "media-wiki", wiki_obj, reset=True)
+        db.session.commit()
+        txt_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first()
+        assert txt_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
+        png_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/test.png").first()
+        assert png_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
 
 
 def test_search(client, api_key):
@@ -2004,12 +2020,14 @@ def test_pending_invite_lifecycle(client, api_key):
         "pending invite should still be waiting"
 
     # simulate email verification (Google OAuth path in prod, direct flag here)
-    future = User.query.filter_by(username="future1").first()
-    future.email_verified_at = utcnow()
-    db.session.commit()
-    applied = materialize_pending_invites_for(future)
-    db.session.commit()
-    assert len(applied) == 1
+    from app.postgres_git import repository_transaction
+    with repository_transaction():
+        future = User.query.filter_by(username="future1").first()
+        future.email_verified_at = utcnow()
+        db.session.commit()
+        applied = materialize_pending_invites_for(future)
+        db.session.commit()
+        assert len(applied) == 1
 
     # PendingInvite row consumed
     assert PendingInvite.query.filter_by(email="future-user@example.com").count() == 0
@@ -2611,7 +2629,9 @@ def run_all():
                 print(f"  PASS  {name}")
                 passed += 1
             except AssertionError as e:
-                print(f"  FAIL  {name}: {e}")
+                from traceback import extract_tb
+                frame = extract_tb(e.__traceback__)[-1]
+                print(f"  FAIL  {name} ({frame.name}:{frame.lineno}): {e}")
                 failed += 1
             except Exception as e:
                 print(f"  ERROR {name}: {e}")

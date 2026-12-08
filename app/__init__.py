@@ -11,8 +11,8 @@ from flask_wtf.csrf import CSRFProtect
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 if os.environ.get("WIKIHUB_STORE") == "postgres":
-    from app.postgres_git import WikiSession
-    db = SQLAlchemy(session_options={"class_": WikiSession, "join_transaction_mode": "create_savepoint"})
+    from app.postgres_git import WikiSession, session_scope
+    db = SQLAlchemy(session_options={"class_": WikiSession, "scopefunc": session_scope, "join_transaction_mode": "create_savepoint"})
 else:
     db = SQLAlchemy()
 login_manager = LoginManager()
@@ -112,6 +112,8 @@ def create_app(config_class="config.Config"):
             ensure_official_wiki()
         db.session.commit()
 
+    from app.postgres_git import repository_transaction
+
     @app.cli.group("wikihub")
     def wikihub_cli():
         """wikihub maintenance commands."""
@@ -119,6 +121,7 @@ def create_app(config_class="config.Config"):
     @wikihub_cli.command("reindex")
     @click.argument("wiki_ref", required=False)
     @click.option("--all", "all_wikis", is_flag=True, default=False)
+    @repository_transaction(writing=True)
     def reindex_command(wiki_ref=None, all_wikis=False):
         from app.models import User, Wiki
         from app.wiki_ops import index_repo_pages
@@ -139,6 +142,7 @@ def create_app(config_class="config.Config"):
 
     @wikihub_cli.command("verify")
     @click.argument("wiki_ref")
+    @repository_transaction(writing=False)
     def verify_command(wiki_ref):
         from app.models import User, Wiki
         from app.git_sync import list_files_in_repo
@@ -169,6 +173,7 @@ def create_app(config_class="config.Config"):
     @wikihub_cli.command("rebuild-mirrors")
     @click.option("--all", "all_wikis", is_flag=True, default=False)
     @click.argument("wiki_ref", required=False)
+    @repository_transaction(writing=True)
     def rebuild_mirrors_command(all_wikis=False, wiki_ref=None):
         """full rebuild of public mirrors (safety net for incremental updates)."""
         from app.models import User, Wiki

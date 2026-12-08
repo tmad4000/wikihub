@@ -1,4 +1,5 @@
 """Request-scoped Git checkouts backed by the same PostgreSQL transaction as WikiHub's ORM."""
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -7,20 +8,28 @@ import subprocess
 import tempfile
 import zlib
 
-from flask import current_app, g, has_request_context, request
+from flask import current_app, g, has_app_context, has_request_context, request
 from flask_sqlalchemy.session import Session
 from sqlalchemy import text
 
 
+def session_scope():
+    if has_request_context():
+        return ("request", id(request._get_current_object()))
+    if getattr(g, "wiki_command", None) is not None:
+        return ("command", id(g.wiki_command))
+    return ("app", id(g._get_current_object()))
+
+
 class WikiSession(Session):
     def get_bind(self, mapper=None, clause=None, bind=None, **kwargs):
-        if has_request_context() and getattr(g, "wiki_connection", None) is not None:
+        if has_app_context() and getattr(g, "wiki_connection", None) is not None:
             return g.wiki_connection
         return super().get_bind(mapper=mapper, clause=clause, bind=bind, **kwargs)
 
 
 def repo_directory(owner=None, name=None):
-    if has_request_context() and getattr(g, "wiki_checkout", None) is not None:
+    if has_app_context() and getattr(g, "wiki_checkout", None) is not None:
         restore(g.wiki_connection, g.wiki_checkout.name, owner, name)
         return g.wiki_checkout.name
     return current_app.config["REPOS_DIR"]
@@ -127,48 +136,79 @@ def persist(conn, root, original_refs):
             conn.execute(text("DELETE FROM git_repositories WHERE owner_name=:owner AND repository=:name"), {"owner":owner,"name":name})
 
 
+def begin(writing):
+    from app import db
+    g.wiki_writing = writing
+    isolation = "READ COMMITTED" if writing else "REPEATABLE READ"
+    g.wiki_connection = db.engine.connect().execution_options(isolation_level=isolation)
+    g.wiki_tx = g.wiki_connection.begin()
+    if writing:
+        g.wiki_connection.execute(text("SELECT pg_advisory_xact_lock(713596421)"))
+    else:
+        g.wiki_connection.execute(text("SET TRANSACTION READ ONLY"))
+    g.wiki_checkout = tempfile.TemporaryDirectory(prefix="wiki-checkout-")
+    g.wiki_original_refs = {}
+    g.wiki_loaded = set()
+
+
+def finish(success):
+    from app import db
+    if not getattr(g, "wiki_tx", None) or not g.wiki_tx.is_active:
+        return
+    db.session.remove()
+    if success and g.wiki_writing:
+        persist(g.wiki_connection, g.wiki_checkout.name, g.wiki_original_refs)
+        g.wiki_tx.commit()
+    else:
+        g.wiki_tx.rollback()
+
+
+def close():
+    from app import db
+    db.session.remove()
+    connection = g.pop("wiki_connection", None)
+    if connection is not None:
+        connection.close()
+    checkout = g.pop("wiki_checkout", None)
+    if checkout is not None:
+        checkout.cleanup()
+    for key in ("wiki_tx", "wiki_original_refs", "wiki_loaded", "wiki_writing"):
+        g.pop(key, None)
+
+
+@contextmanager
+def repository_transaction(writing=True):
+    """Run a maintenance operation against the same refs and ORM transaction as HTTP."""
+    if os.environ.get("WIKIHUB_STORE") != "postgres" or getattr(g, "wiki_checkout", None) is not None:
+        yield
+        return
+    g.wiki_command = object()
+    try:
+        begin(writing)
+        yield
+        finish(True)
+    finally:
+        close()
+        g.pop("wiki_command", None)
+
+
 def install(app, db):
     @app.before_request
     def begin_checkout():
-        if request.endpoint in ("static","wiki_stage.health","wiki_stage.login"):
+        if request.endpoint in ("static", "wiki_stage.health", "wiki_stage.login"):
             return
-        # Each native request can call db.session.commit() several times. Those commits
-        # release savepoints. Only finish_checkout publishes Git refs and relational edits.
-        # The original API records key use and its login links can consume a
-        # challenge on GET. Only the explicitly enrolled staging reader set is
-        # known to make its GETs side-effect free.
+        # The original API records key use and consumes some challenges on GET.
+        # Only enrolled staging reads can use a read-only transaction.
         writing = (os.environ.get("WIKIHUB_STAGE") != "1"
-                   or request.method not in ("GET","HEAD")
+                   or request.method not in ("GET", "HEAD")
                    or request.endpoint == "wiki_stage.callback")
-        g.wiki_writing = writing
-        conn = db.engine.connect().execution_options(isolation_level="READ COMMITTED" if writing else "REPEATABLE READ")
-        g.wiki_connection = conn
-        g.wiki_tx = conn.begin()
-        if writing:
-            conn.execute(text("SELECT pg_advisory_xact_lock(713596421)"))
-        else:
-            conn.execute(text("SET TRANSACTION READ ONLY"))
-        g.wiki_checkout = tempfile.TemporaryDirectory(prefix="wiki-request-")
-        g.wiki_original_refs = {}
-        g.wiki_loaded = set()
+        begin(writing)
 
     @app.after_request
     def finish_checkout(response):
-        tx=getattr(g,"wiki_tx",None)
-        if tx is None or not tx.is_active:
-            return response
-        db.session.remove()
-        if g.wiki_writing and response.status_code<400:
-            persist(g.wiki_connection,g.wiki_checkout.name,g.wiki_original_refs)
-            tx.commit()
-        else:
-            tx.rollback()
+        finish(response.status_code < 400)
         return response
 
     @app.teardown_request
     def close_checkout(_error):
-        db.session.remove()
-        conn=getattr(g,"wiki_connection",None)
-        if conn is not None:conn.close()
-        directory=getattr(g,"wiki_checkout",None)
-        if directory is not None:directory.cleanup()
+        close()
