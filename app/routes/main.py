@@ -1,3 +1,4 @@
+from app.postgres_git import repo_directory
 from flask import current_app, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import login_required, logout_user, current_user
 
@@ -200,7 +201,7 @@ def delete_account_api():
     wikis = Wiki.query.filter_by(owner_id=user_id).all()
     for wiki in wikis:
         delete_wiki_repos(username, wiki.slug)
-    user_dir = os.path.join(current_app.config["REPOS_DIR"], username)
+    user_dir = os.path.join(repo_directory(), username)
     if os.path.isdir(user_dir):
         shutil.rmtree(user_dir)
 

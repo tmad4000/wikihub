@@ -20,6 +20,7 @@ import stat
 import subprocess
 
 import bcrypt
+from app.postgres_git import repo_directory
 from flask import Blueprint, request, Response, abort, current_app
 
 from app import db
@@ -32,7 +33,7 @@ HOOK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks
 
 def _repo_path(username, slug, public=False):
     """return filesystem path for a wiki's bare repo."""
-    repos_dir = current_app.config["REPOS_DIR"]
+    repos_dir = repo_directory()
     safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
     safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
     suffix = "-public" if public else ""

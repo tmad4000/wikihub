@@ -1,0 +1,78 @@
+"""Staging-only hosted login. Keep every original WikiHub user in its original scope."""
+import hashlib
+import os
+
+from authlib.integrations.flask_client import OAuth
+from flask import Blueprint, abort, jsonify, redirect, request, session
+from flask_login import current_user, login_user
+from sqlalchemy import text
+
+from app import db
+from app.models import User
+
+BASE = "https://wikihub.stg.ideaflow.page:9026"
+ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
+READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
+        "api.get_wiki", "api.list_pages", "api.read_page", "static"}
+WRITE = {"api.create_wiki", "api.create_page", "api.replace_page"}
+
+
+def install_staging(app):
+    if os.environ.get("WIKIHUB_STORE") != "postgres" or app.config["BASE_URL"] != BASE:
+        raise RuntimeError("invalid WikiHub staging backend or origin")
+    app.config.update(SESSION_COOKIE_NAME="__Host-wikihub", SESSION_COOKIE_DOMAIN=None)
+    bp = Blueprint("wiki_stage", __name__)
+    remote = OAuth(app).register("ideaflow", client_id=os.environ["IDEAFLOW_CLIENT_ID"],
+        client_secret=os.environ["IDEAFLOW_CLIENT_SECRET"], server_metadata_url=ISSUER+"/.well-known/openid-configuration",
+        client_kwargs={"scope":"openid email profile","code_challenge_method":"S256"})
+    @bp.get("/auth/ideaflow")
+    def login():
+        return remote.authorize_redirect(BASE+"/auth/ideaflow/callback")
+
+    @bp.get("/auth/ideaflow/callback")
+    def callback():
+        token = remote.authorize_access_token()
+        claims = token.get("userinfo") or {}
+        subject = claims.get("sub")
+        if claims.get("iss") != ISSUER or not isinstance(subject, str) or not subject:
+            abort(403)
+        profile = remote.userinfo(token=token)
+        if profile.get("sub") != subject or profile.get("email_verified") is not True or profile.get("email") not in (
+                "reader@staging.invalid","editor@staging.invalid"):
+            abort(403)
+        params = {"issuer":ISSUER, "sub":subject}
+        uid = db.session.execute(text("SELECT user_id FROM staging_members WHERE issuer=:issuer AND subject=:sub"),params).scalar()
+        if uid is None:
+            name = "stage-"+hashlib.sha256((ISSUER+"\0"+subject).encode()).hexdigest()[:24]
+            user = User(username=name, display_name="Staging wiki owner")
+            db.session.add(user)
+            db.session.flush()
+            db.session.execute(text("INSERT INTO staging_members VALUES (:issuer,:sub,:uid)"),{**params,"uid":user.id})
+            db.session.commit()
+        else:
+            user = db.session.get(User,uid)
+        session.clear()
+        login_user(user)
+        return redirect(BASE+"/")
+
+    @bp.get("/auth/staging-account")
+    def account():
+        return jsonify(username=current_user.username if current_user.is_authenticated else None)
+
+    @bp.get("/health/staging")
+    def health():
+        return jsonify(store="postgres", staging=True)
+
+    app.register_blueprint(bp)
+    @app.before_request
+    def allow_staged_routes():
+        endpoint=request.endpoint or ""
+        if endpoint=="auth.login" or request.path=="/login":
+            return redirect(BASE+"/auth/ideaflow")
+        if endpoint.startswith("wiki_stage.") or (endpoint in READ and request.method in ("GET","HEAD")):
+            return None
+        if endpoint in WRITE and request.method in ("POST","PUT"):
+            if request.headers.get("Origin") != BASE or not request.is_json:
+                abort(403)
+            return None
+        return jsonify(error="unavailable on the staging backend"),503

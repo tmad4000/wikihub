@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 
+from app.postgres_git import repo_directory
 from flask import current_app
 
 from app.content_utils import parse_markdown_document, strip_private_bands
@@ -31,7 +32,7 @@ _AUTHOR_ENV = {
 
 
 def _repo_path(username, slug, public=False):
-    repos_dir = current_app.config["REPOS_DIR"]
+    repos_dir = repo_directory()
     safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
     safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
     suffix = "-public" if public else ""

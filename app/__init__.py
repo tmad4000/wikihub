@@ -10,7 +10,11 @@ from flask_login import LoginManager
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-db = SQLAlchemy()
+if os.environ.get("WIKIHUB_STORE") == "postgres":
+    from app.postgres_git import WikiSession
+    db = SQLAlchemy(session_options={"class_": WikiSession, "join_transaction_mode": "create_savepoint"})
+else:
+    db = SQLAlchemy()
 login_manager = LoginManager()
 csrf = CSRFProtect()
 
@@ -75,8 +79,16 @@ def create_app(config_class="config.Config"):
     from app.routes.auth import init_oauth
     init_oauth(app)
 
+    if os.environ.get("WIKIHUB_STAGE") == "1":
+        from app.staging import install_staging
+        install_staging(app)
+    if os.environ.get("WIKIHUB_STORE") == "postgres":
+        from app.postgres_git import install
+        install(app, db)
+
     from app.canonical_redirect import maybe_redirect
-    app.before_request(maybe_redirect)
+    if os.environ.get("WIKIHUB_STAGE") != "1":
+        app.before_request(maybe_redirect)
 
     from app.url_utils import url_path_from_page_path
 
@@ -96,7 +108,8 @@ def create_app(config_class="config.Config"):
         ))
         db.session.commit()
         from app.wiki_ops import ensure_official_wiki
-        ensure_official_wiki()
+        if os.environ.get("WIKIHUB_STORE") != "postgres":
+            ensure_official_wiki()
         db.session.commit()
 
     @app.cli.group("wikihub")

@@ -7,6 +7,7 @@ import os
 import secrets
 import subprocess
 
+from app.postgres_git import repo_directory
 from flask import Response, current_app, jsonify, request
 
 from app.url_utils import url_path_from_page_path
@@ -249,7 +250,7 @@ def rename_wiki(owner, slug):
             return {"error": "conflict", "message": f"Slug '{new_slug}' is reserved by another wiki's redirect"}, 409
 
     old_slug = wiki.slug
-    repos_dir = current_app.config["REPOS_DIR"]
+    repos_dir = repo_directory()
     safe_user = "".join(c for c in owner_user.username if c.isalnum() or c in "-_")
 
     # rename git repos on disk

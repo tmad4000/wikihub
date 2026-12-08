@@ -16,6 +16,7 @@ import time
 import uuid
 
 import anthropic
+from app.postgres_git import repo_directory
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from app.auth_utils import get_current_user_from_request
@@ -387,7 +388,7 @@ def agent_chat():
     # Clean up expired sessions periodically
     _cleanup_expired()
 
-    repos_dir = current_app.config["REPOS_DIR"]
+    repos_dir = repo_directory()
     base_url = request.host_url.rstrip("/")
 
     # Get or create session
