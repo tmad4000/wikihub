@@ -13,7 +13,7 @@ from app.models import User
 BASE = "https://wikihub.stg.ideaflow.page:9026"
 ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
 READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
-        "api.get_wiki", "api.list_pages", "api.read_page", "static"}
+        "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "auth.logout", "static"}
 WRITE = {"api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
          "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
 
@@ -65,7 +65,21 @@ def install_staging(app):
     def health():
         return jsonify(store="postgres", staging=True)
 
+    @bp.get("/logout")
+    def logout_alias():
+        if current_user.is_authenticated:
+            return app.view_functions["auth.logout"]()
+        return redirect(BASE+"/")
+
     app.register_blueprint(bp)
+    @app.after_request
+    def protect_search_cache(response):
+        if request.endpoint == "api.search_pages":
+            response.headers["Cache-Control"] = "private, no-store"
+            response.vary.add("Cookie")
+            response.vary.add("Authorization")
+        return response
+
     @app.before_request
     def allow_staged_routes():
         endpoint=request.endpoint or ""

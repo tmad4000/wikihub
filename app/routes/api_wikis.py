@@ -1347,8 +1347,11 @@ def search_pages():
     scope = request.args.get("scope", "global")
     wiki_param = request.args.get("wiki")
     tag = request.args.get("tag")
-    limit = min(int(request.args.get("limit", 20)), 100)
-    offset = int(request.args.get("offset", 0))
+    try:
+        limit = max(0, min(int(request.args.get("limit", 20)), 100))
+        offset = max(0, int(request.args.get("offset", 0)))
+    except ValueError:
+        return jsonify(error="Invalid search pagination"), 400
 
     query = Page.query.join(Wiki).join(User, Wiki.owner_id == User.id)
     public_search_visibilities = ("public", "public-view", "public-edit")
@@ -1375,20 +1378,21 @@ def search_pages():
             db.cast(Page.frontmatter_json["tags"], db.String).contains(tag)
         )
 
-    # fuzzy search: combine full-text, ILIKE on title/path, and trigram similarity
+    # Older wiki rows can lack the stored vector. Search their indexed metadata with core PostgreSQL.
     like_pattern = f"%{q}%"
     ts_query = db.func.plainto_tsquery("english", q)
+    vector = db.func.coalesce(Page.search_vector,
+        db.func.to_tsvector("english", db.func.concat_ws(" ", Page.title, Page.path, Page.excerpt)))
     fuzzy_filter = db.or_(
-        Page.search_vector.op("@@")(ts_query),
+        vector.op("@@")(ts_query),
         Page.title.ilike(like_pattern),
         Page.path.ilike(like_pattern),
     )
     query = query.filter(fuzzy_filter)
 
-    # rank: full-text rank + trigram similarity on title for ordering
-    ts_rank = db.func.ts_rank(Page.search_vector, ts_query)
-    trgm_sim = db.func.similarity(db.func.coalesce(Page.title, Page.path), q)
-    ordered_query = query.order_by((ts_rank + trgm_sim).desc())
+    # The shared pg_trgm extension belongs to a different application schema.
+    ordered_query = query.order_by(db.func.ts_rank(vector, ts_query).desc(),
+        Page.title.ilike(like_pattern).desc(), Page.id.asc())
 
     if user:
         acl_rules_by_wiki = {}
