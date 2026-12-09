@@ -464,17 +464,16 @@ def _folder_index_content(username, slug, folder_path, public=False):
     return None, None
 
 
-def _git_history(username, slug, public=False, path=None, limit=50):
+def _git_history(username, slug, public=False, path=None, limit=50, offset=0):
     from app.git_backend import _repo_path
 
     repo = _repo_path(username, slug, public=public)
     if not os.path.isdir(repo):
         return []
 
-    # use %x00 (NUL) as record separator — cleaner than \x1e with --name-only
     cmd = [
         "git", "-C", repo, "log",
-        f"--max-count={limit}",
+        f"--max-count={limit}", f"--skip={offset}",
         "--format=%H%x1f%an%x1f%aI%x1f%s",
         "--name-only",
     ]

@@ -1244,7 +1244,7 @@ function deletePage() {
   if (!confirm('Delete "{{ page.path }}"? This cannot be undone.')) return;
   var btn = event.currentTarget;
   setButtonLoading(btn, 'Deleting...');
-  fetch('/api/v1/wikis/{{ owner.username }}/{{ wiki.slug }}/pages/{{ page.path }}', {method: 'DELETE'})
+  fetch('/api/v1/wikis/{{ owner.username }}/{{ wiki.slug }}/pages/{{ page.path }}', {method: 'DELETE', headers: {'Content-Type':'application/json'}, body: '{}'})
     .then(r => { if (r.ok) location.href = '/@{{ owner.username }}/{{ wiki.slug }}'; else { btn.classList.remove('btn-loading'); btn.textContent = 'Delete'; alert('Delete failed'); } });
 }
 

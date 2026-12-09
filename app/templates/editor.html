@@ -684,13 +684,24 @@ if (navigator.modelContext && typeof navigator.modelContext.registerTool === 'fu
   });
 }
 
-document.getElementById('editor-form').addEventListener('submit', function(event) {
-  if (!editorConfig.existingPage) {
-    setSaveButtonLoading(true);
-    return;
-  }
+document.getElementById('editor-form').addEventListener('submit', async function(event) {
   event.preventDefault();
-  saveExistingPage('normal');
+  if (editorConfig.existingPage) return saveExistingPage('normal');
+  if (editorState.saving) return;
+  const path = currentPath();
+  setSaveButtonLoading(true);
+  try {
+    const api = '/api/v1/wikis/' + encodeURIComponent(editorConfig.owner) + '/' + encodeURIComponent(editorConfig.slug) + '/pages';
+    const response = await fetch(api, {method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({path, content: ta.value, visibility: visibilityInput.value})});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || 'Could not create page');
+    window.location.href = '/@' + encodeURIComponent(editorConfig.owner) + '/' + encodeURIComponent(editorConfig.slug) + '/' + encodedPath(path.replace(/\.md$/, ''));
+  } catch (error) {
+    setBanner(error.message || 'Could not create page', [], 'conflict');
+  } finally {
+    setSaveButtonLoading(false);
+  }
 });
 
 setInterval(pollForRemoteChanges, 15000);

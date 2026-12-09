@@ -4,13 +4,13 @@ wiki + page REST API endpoints.
 
 import json
 import os
+import re
 import secrets
 import subprocess
 
 from app.postgres_git import repo_directory
 from flask import Response, current_app, jsonify, request
 
-from app.url_utils import url_path_from_page_path
 
 from app import db
 from app.models import User, Wiki, Page, Star, Fork, Wikilink, WikiSlugRedirect, PendingInvite, utcnow
@@ -605,6 +605,10 @@ def replace_page(owner, slug, page_path):
 @api_auth_optional
 @rate_limit_writes()
 def patch_page(owner, slug, page_path):
+    return _apply_page_patch(owner, slug, page_path, request.get_json(silent=True) or {})
+
+
+def _apply_page_patch(owner, slug, page_path, data):
     owner_user, wiki, err = _get_wiki_or_404(owner, slug)
     if err:
         return err
@@ -629,7 +633,6 @@ def patch_page(owner, slug, page_path):
         if expected != page.content_hash:
             return {"error": "conflict", "message": "Page was modified since you last read it (ETag mismatch). Re-fetch and retry."}, 409
 
-    data = request.get_json(silent=True) or {}
     new_path = data.get("new_path")
     content = data.get("content")
     append_section = data.get("append_section")
@@ -1037,6 +1040,8 @@ def _email_share_context(owner_user, wiki, inviter_user):
 
 def _notify_existing_user(*, target_username, role, ctx):
     """Fire a share-invite email to an already-registered user; safe no-op if no email."""
+    if os.environ.get("WIKIHUB_STAGE") == "1":
+        return
     target = User.query.filter_by(username=target_username).first()
     if not target or not target.email:
         return
@@ -1314,25 +1319,12 @@ def shared_with_me():
 
 @api_bp.route("/wikis/<owner>/<slug>/pages/<path:page_path>/append-section", methods=["POST"])
 @api_auth_optional
+@rate_limit_writes()
 def append_section(owner, slug, page_path):
-    page_path = _normalize_page_path_param(page_path)
-    canonical_path = url_path_from_page_path(page_path, strip_md=False)
-    payload = request.get_json(silent=True) or {}
-    patch_payload = {
-        "heading": payload.get("heading"),
-        "content": payload.get("content"),
-    }
-    headers = {}
-    auth = request.headers.get("Authorization")
-    if auth:
-        headers["Authorization"] = auth
-    with current_app.test_client() as client:
-        resp = client.patch(
-            f"/api/v1/wikis/{owner}/{slug}/pages/{canonical_path}",
-            json={"append_section": patch_payload},
-            headers=headers,
-        )
-        return (resp.get_data(), resp.status_code, resp.headers.items())
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not all(isinstance(payload.get(key), str) for key in ("heading", "content")):
+        return {"error": "bad_request", "message": "append_section requires heading and content"}, 400
+    return _apply_page_patch(owner, slug, page_path, {"append_section": payload})
 
 
 # --- search ---
@@ -1436,50 +1428,17 @@ def wiki_history(owner, slug):
     if err:
         return err
 
-    from app.git_backend import _repo_path
+    from app.routes.wiki import _git_history
 
     user = getattr(request, "current_user", None)
     is_owner = bool(user and user.id == wiki.owner_id)
-    repo = _repo_path(owner_user.username, wiki.slug, public=not is_owner)
-    if not os.path.isdir(repo):
-        return jsonify({"commits": [], "total": 0})
-
-    limit = min(int(request.args.get("limit", 20)), 100)
-    offset = max(int(request.args.get("offset", 0)), 0)
-    path = request.args.get("path")
-
-    cmd = [
-        "git",
-        "-C",
-        repo,
-        "log",
-        "--format=%H%x1f%an%x1f%aI%x1f%s%x1e",
-        "--name-only",
-        f"--max-count={limit}",
-        f"--skip={offset}",
-    ]
-    if path:
-        cmd += ["--", path]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        return {"error": "git_error", "message": result.stderr.strip() or "Unable to read history"}, 500
-
-    commits = []
-    for chunk in result.stdout.split("\x1e"):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        lines = [line for line in chunk.splitlines() if line.strip()]
-        header = lines[0].split("\x1f")
-        files_changed = lines[1:]
-        commits.append({
-            "sha": header[0],
-            "author": header[1],
-            "date": header[2],
-            "message": header[3],
-            "files_changed": files_changed,
-        })
-
+    try:
+        limit = max(0, min(int(request.args.get("limit", 20)), 100))
+        offset = max(int(request.args.get("offset", 0)), 0)
+    except ValueError:
+        return {"error": "invalid", "message": "Invalid history pagination"}, 400
+    commits = _git_history(owner_user.username, wiki.slug, public=not is_owner,
+                           path=request.args.get("path"), limit=limit, offset=offset)
     return jsonify({"commits": commits, "total": len(commits)})
 
 
@@ -1497,8 +1456,10 @@ def revert_page(owner, slug):
     data = request.get_json(silent=True) or {}
     sha = data.get("sha", "").strip()
     path = data.get("path", "").strip()
-    if not sha or not path:
-        return {"error": "invalid", "message": "sha and path are required"}, 400
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", sha) or not path:
+        return {"error": "invalid", "message": "A commit SHA and a page path are required"}, 400
+    if not Page.query.filter_by(wiki_id=wiki.id, path=path).first():
+        return {"error": "not_found", "message": "Page not found"}, 404
 
     from app.git_backend import _repo_path
 

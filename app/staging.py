@@ -1,6 +1,7 @@
 """Staging-only hosted login. Keep every original WikiHub user in its original scope."""
 import hashlib
 import os
+import re
 
 from authlib.integrations.flask_client import OAuth
 from flask import Blueprint, abort, jsonify, redirect, request, session
@@ -13,9 +14,9 @@ from app.models import User
 BASE = "https://wikihub.stg.ideaflow.page:9026"
 ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
 READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
-        "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "auth.logout", "static"}
+        "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "api.search_users", "api.list_grants", "api.shared_with_me", "api.wiki_history", "wiki.new_page", "wiki.edit_page", "auth.logout", "static"}
 WRITE = {"api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
-         "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
+         "api.append_section": "POST", "api.revert_page": "POST", "api.share_wiki": "POST", "api.unshare": "DELETE", "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
 
 
 def install_staging(app):
@@ -74,7 +75,7 @@ def install_staging(app):
     app.register_blueprint(bp)
     @app.after_request
     def protect_search_cache(response):
-        if request.endpoint == "api.search_pages":
+        if request.endpoint in ("api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
             response.headers["Cache-Control"] = "private, no-store"
             response.vary.add("Cookie")
             response.vary.add("Authorization")
@@ -90,5 +91,12 @@ def install_staging(app):
         if WRITE.get(endpoint) == request.method:
             if request.headers.get("Origin") != BASE or not request.is_json:
                 abort(403)
+            if endpoint in ("api.share_wiki", "api.unshare"):
+                data = request.get_json(silent=True)
+                if not isinstance(data, dict) or not isinstance(data.get("username"), str) or not data["username"] or data.get("email"):
+                    return jsonify(error="Choose a staging account by username"), 400
+                pattern = data.get("pattern", "")
+                if not isinstance(pattern, str) or not re.fullmatch(r"(?:\*|[\w.-]+(?:/[\w.-]+)*(?:/\*)?)", pattern) or any(x in (".", "..", ".wikihub") for x in pattern.split("/")):
+                    return jsonify(error="Invalid share scope"), 400
             return None
         return jsonify(error="unavailable on the staging backend"),503
