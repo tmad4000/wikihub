@@ -4,7 +4,8 @@ permissions:
   contents: read
 jobs:
   worker-runtime:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, gcp]
     services:
       postgres:
         image: postgres:16
@@ -13,26 +14,33 @@ jobs:
           POSTGRES_PASSWORD: runtime_test
           POSTGRES_DB: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1::5432
         options: >-
           --health-cmd "pg_isready -U runtime_test -d postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      WORKER_TEST_DATABASE_URL: postgresql://runtime_test:runtime_test@127.0.0.1:5432/postgres
     steps:
+      - name: Select this job's PostgreSQL port
+        env:
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+        run: echo "WORKER_TEST_DATABASE_URL=postgresql://runtime_test:runtime_test@127.0.0.1:$PGPORT/postgres" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements.txt
+      - name: Install Python dependencies in this job's environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -r requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: python tests/test_gunicorn_runtime.py
       - run: python tests/test_directory_scaling.py
       - run: python tests/test_reader_scaling.py
       - run: python tests/test_reader_acl_privacy.py
   e2e:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, gcp]
     timeout-minutes: 30
     services:
       postgres:
@@ -42,15 +50,13 @@ jobs:
           POSTGRES_PASSWORD: wikihub
           POSTGRES_DB: wikihub_test
         ports:
-          - 5432:5432
+          - 127.0.0.1::5432
         options: >-
           --health-cmd "pg_isready -U wikihub -d wikihub_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql://wikihub:wikihub@127.0.0.1:5432/wikihub_test
-      REPOS_DIR: /tmp/wikihub-test-repos
       SECRET_KEY: ci-test-secret
       ADMIN_TOKEN: ci-test-admin-token
       PYTHONUNBUFFERED: "1"
@@ -62,12 +68,30 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m pip install -r requirements.txt
-      - run: git config --global user.email ci@wikihub.md && git config --global user.name "wikihub ci"
+      - name: Install Python dependencies in this job's environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -r requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Set up this job's database and Git repositories
+        env:
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          {
+            echo "PGPORT=$PGPORT"
+            echo "DATABASE_URL=postgresql://wikihub:wikihub@127.0.0.1:$PGPORT/wikihub_test"
+            echo "REPOS_DIR=$RUNNER_TEMP/wikihub-test-repos"
+            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/wikihub.gitconfig"
+          } >> "$GITHUB_ENV"
+          git config --file "$RUNNER_TEMP/wikihub.gitconfig" user.email ci@wikihub.md
+          git config --file "$RUNNER_TEMP/wikihub.gitconfig" user.name "wikihub ci"
       - run: python tests/test_e2e.py
       - name: OAuth pending-state cookie growth and callback lifecycle
         run: python tests/test_oauth_pending.py
       - name: Delegated connector identity, ACL and replay regression
+        env:
+          POSTGRES_ID: ${{ job.services.postgres.id }}
         run: |
-          PGPASSWORD=wikihub createdb -h 127.0.0.1 -U wikihub wikihub_ecosystem_adapter_test
-          DATABASE_URL=postgresql://wikihub:wikihub@127.0.0.1:5432/wikihub_ecosystem_adapter_test REPOS_DIR=/tmp/wikihub-ecosystem-connector-test-repos python tests/test_connector.py
+          docker exec "$POSTGRES_ID" createdb -U wikihub wikihub_ecosystem_adapter_test
+          DATABASE_URL="postgresql://wikihub:wikihub@127.0.0.1:$PGPORT/wikihub_ecosystem_adapter_test" \
+            REPOS_DIR="$RUNNER_TEMP/wikihub-ecosystem-connector-test-repos" python tests/test_connector.py
