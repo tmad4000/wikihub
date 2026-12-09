@@ -15,7 +15,7 @@ BASE = "https://wikihub.stg.ideaflow.page:9026"
 ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
 READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
         "wiki.sidebar_json", "wiki.wiki_settings", "wiki.wiki_zip", "api.get_account",
-        "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "api.search_users", "api.list_grants", "api.shared_with_me", "api.wiki_history", "wiki.new_page", "wiki.edit_page", "auth.logout", "static"}
+        "main.create_wiki_web", "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "api.search_users", "api.list_grants", "api.shared_with_me", "api.wiki_history", "wiki.new_page", "wiki.edit_page", "auth.logout", "static"}
 WRITE = {"api.update_wiki": "PATCH", "api.delete_wiki": "DELETE", "api.star_wiki": "POST", "api.unstar_wiki": "DELETE",
          "api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
          "api.append_section": "POST", "api.revert_page": "POST", "api.share_wiki": "POST", "api.unshare": "DELETE", "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
@@ -77,7 +77,7 @@ def install_staging(app):
     app.register_blueprint(bp)
     @app.after_request
     def protect_search_cache(response):
-        if request.endpoint in ("api.get_account","api.get_wiki","wiki.sidebar_json","wiki.wiki_settings","wiki.wiki_zip","api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
+        if request.endpoint in ("main.create_wiki_web","api.get_account","api.get_wiki","wiki.sidebar_json","wiki.wiki_settings","wiki.wiki_zip","api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
             response.headers["Cache-Control"] = "private, no-store"
             response.vary.add("Cookie")
             response.vary.add("Authorization")
@@ -89,6 +89,12 @@ def install_staging(app):
         if endpoint=="auth.login" or request.path=="/login":
             return redirect(BASE+"/auth/ideaflow")
         if endpoint.startswith("wiki_stage.") or (endpoint in READ and request.method in ("GET","HEAD")):
+            return None
+        if endpoint == "main.create_wiki_web" and request.method == "POST":
+            if request.headers.get("Origin") != BASE:
+                abort(403)
+            if request.mimetype not in ("application/x-www-form-urlencoded", "multipart/form-data"):
+                abort(415)
             return None
         if WRITE.get(endpoint) == request.method:
             if request.headers.get("Origin") != BASE or not request.is_json:
