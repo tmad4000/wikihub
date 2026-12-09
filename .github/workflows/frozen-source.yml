@@ -18,16 +18,26 @@ jobs:
           --health-cmd "pg_isready -U wikihub -d wikihub_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Extract the frozen application archive
+        env:
+          SOURCE_SHA: a863d653664fcc8bb52e738db36c355b80496287
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source_dir=$(mktemp -d "$RUNNER_TEMP/wiki65.XXXXXX")
+          curl --fail --silent --show-error --location \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$SOURCE_SHA" \
+            | tar -xz --strip-components=1 -C "$source_dir"
+          test -f "$source_dir/tests/test_e2e.py"
+          test -f "$source_dir/tests/pg_read_concurrency.py"
+          echo "WIKI_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
       - name: Run both frozen-source suites with private localhost and temp storage
         env:
           POSTGRES_ID: ${{ job.services.postgres.id }}
         run: |
           docker run --rm --network "container:$POSTGRES_ID" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --workdir /src \
+            --mount "type=bind,src=$WIKI_SOURCE_DIR,dst=/src,readonly" --workdir /src \
             -e PGUSER=wikihub -e PGPASSWORD=wikihub -e WIKIHUB_STORE=postgres \
             -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 \
             python:3.12-bookworm bash -eu -c '
@@ -37,3 +47,15 @@ jobs:
               python tests/test_e2e.py
               python tests/pg_read_concurrency.py
             '
+      - name: Remove this job's extracted sources
+        if: always() && env.WIKI_SOURCE_DIR != ''
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import shutil
+          from pathlib import Path
+          path = Path(os.environ["WIKI_SOURCE_DIR"])
+          assert path.parent.resolve() == Path(os.environ["RUNNER_TEMP"]).resolve()
+          assert path.name.startswith("wiki65.")
+          shutil.rmtree(path)
+          PYTHON
