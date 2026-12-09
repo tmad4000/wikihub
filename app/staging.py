@@ -2,10 +2,13 @@
 import hashlib
 import os
 import re
+import secrets
+from urllib.parse import urlsplit, parse_qs
 
 from authlib.integrations.flask_client import OAuth
-from flask import Blueprint, abort, jsonify, redirect, request, session
-from flask_login import current_user, login_user
+from flask import g, render_template, Blueprint, abort, jsonify, redirect, request, session
+from flask_login import current_user, login_user, logout_user
+from app import browser_sessions as bindings
 from sqlalchemy import text
 
 from app import db
@@ -29,10 +32,21 @@ def install_staging(app):
         client_kwargs={"scope":"openid email profile","code_challenge_method":"S256"})
     @bp.get("/auth/ideaflow")
     def login():
-        return remote.authorize_redirect(BASE+"/auth/ideaflow/callback")
+        prompt="select_account" if request.args.get("switch")=="1" else "none" if request.args.get("silent")=="1" else None
+        response=remote.authorize_redirect(BASE+"/auth/ideaflow/callback",**({"prompt":prompt} if prompt else {}))
+        if prompt=="none":
+            session["wiki_silent_state"]=parse_qs(urlsplit(response.location).query)["state"][0]
+        else:
+            session.pop("wiki_silent_state",None)
+        return response
 
     @bp.get("/auth/ideaflow/callback")
     def callback():
+        silent=session.pop("wiki_silent_state",None)
+        state=request.args.get("state","")
+        if silent and secrets.compare_digest(silent,state) and request.args.get("error") in ("login_required","interaction_required","consent_required","account_selection_required"):
+            remote.framework.clear_state_data(session,state)
+            return redirect(BASE+"/?signin=guest")
         token = remote.authorize_access_token()
         claims = token.get("userinfo") or {}
         subject = claims.get("sub")
@@ -54,23 +68,53 @@ def install_staging(app):
             db.session.commit()
         else:
             user = db.session.get(User,uid)
+        key=bindings.bind(user,token,profile.get("name"))
+        if not key and os.environ.get("IDEAFLOW_REQUIRE_SESSION_STATUS")=="1":
+            abort(503)
+        bindings.forget(session.get("wiki_browser_key"))
         session.clear()
+        if key:
+            session["wiki_browser_key"]=key
         login_user(user)
         return redirect(BASE+"/")
 
     @bp.get("/auth/staging-account")
     def account():
-        return jsonify(username=current_user.username if current_user.is_authenticated else None)
+        return jsonify(username=current_user.username if current_user.is_authenticated else None,
+                       name=(getattr(g,"wiki_binding",None) or {}).get("name"),
+                       logoutMarker=bindings.marker(session["wiki_browser_key"]) if getattr(g,"wiki_binding",None) else None)
 
     @bp.get("/health/staging")
     def health():
         return jsonify(store="postgres", staging=True)
 
+    @bp.post("/auth/ideaflow/logout")
+    def logout():
+        if request.headers.get("Origin")!=BASE:
+            abort(403)
+        key=session.get("wiki_browser_key")
+        local=request.form.get("scope")=="local"
+        if key:
+            if not secrets.compare_digest(request.form.get("session",""),bindings.marker(key)):
+                abort(409)
+            binding=bindings.read(key,current_user)
+            if binding and not local:
+                bindings.end(remote.load_server_metadata().get("end_session_endpoint"),ISSUER,remote.client_id,binding)
+            bindings.forget(key)
+        session.clear()
+        logout_user()
+        if local:
+            session["wiki_local_logout"]=True
+        return redirect(BASE+"/?signin=guest",303)
+
     @bp.get("/logout")
     def logout_alias():
-        if current_user.is_authenticated:
-            return app.view_functions["auth.logout"]()
-        return redirect(BASE+"/")
+        return render_template("wiki_logout.html") if current_user.is_authenticated else redirect(BASE+"/?signin=guest")
+
+    @app.context_processor
+    def account_view():
+        key=session.get("wiki_browser_key")
+        return {"wiki_issuer_menu":True,"wiki_logout_marker":bindings.marker(key) if key else ""}
 
     app.register_blueprint(bp)
     @app.after_request
@@ -84,6 +128,18 @@ def install_staging(app):
     @app.before_request
     def allow_staged_routes():
         endpoint=request.endpoint or ""
+        if current_user.is_authenticated and endpoint not in ("static","wiki_stage.login","wiki_stage.callback","wiki_stage.health"):
+            key=session.get("wiki_browser_key")
+            g.wiki_binding=bindings.read(key,current_user)
+            if (key and (not g.wiki_binding or not bindings.active(ISSUER,remote.client_id,g.wiki_binding["receipt"]))) or (not key and os.environ.get("IDEAFLOW_REQUIRE_SESSION_STATUS")=="1"):
+                # This request may be in a read-only wiki checkout. The inactive receipt already denies identity.
+                session.clear()
+                logout_user()
+                g.wiki_binding=None
+        if endpoint=="auth.logout":
+            return logout_alias()
+        if endpoint in ("main.index","main.explore") and request.method=="GET" and request.headers.get("Sec-Fetch-Dest")=="document" and not current_user.is_authenticated and os.environ.get("IDEAFLOW_AUTO_SIGNIN")=="1" and not session.get("wiki_local_logout") and request.args.get("signin")!="guest":
+            return redirect(BASE+"/auth/ideaflow?silent=1")
         if endpoint=="auth.login" or request.path=="/login":
             return redirect(BASE+"/auth/ideaflow")
         if endpoint.startswith("wiki_stage.") or (endpoint in READ and request.method in ("GET","HEAD")):

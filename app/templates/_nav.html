@@ -57,10 +57,16 @@
           <span>Settings</span>
           <span class="menu-hint">account</span>
         </a>
-        <a href="/auth/logout" class="nav-account-item logout" role="menuitem">
+        {% if wiki_issuer_menu %}<a href="/auth/ideaflow?switch=1" class="nav-account-item">Switch account</a>
+        <form action="/auth/ideaflow/logout" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="session" value="{{ wiki_logout_marker }}">
+          <button class="nav-account-item logout" type="submit">Sign out</button>
+          <button class="nav-account-item" type="submit" name="scope" value="local">Sign out of just WikiHub</button>
+        </form>{% else %}        <a href="/auth/logout" class="nav-account-item logout" role="menuitem">
           <span>Logout</span>
           <span class="menu-hint">exit</span>
-        </a>
+        </a>{% endif %}
       </div>
     </div>
   {% else %}
