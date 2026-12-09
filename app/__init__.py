@@ -79,12 +79,12 @@ def create_app(config_class="config.Config"):
     from app.routes.auth import init_oauth
     init_oauth(app)
 
-    if os.environ.get("WIKIHUB_STAGE") == "1":
-        from app.staging import install_staging
-        install_staging(app)
     if os.environ.get("WIKIHUB_STORE") == "postgres":
         from app.postgres_git import install
         install(app, db)
+    if os.environ.get("WIKIHUB_STAGE") == "1":
+        from app.staging import install_staging
+        install_staging(app)
 
     from app.canonical_redirect import maybe_redirect
     if os.environ.get("WIKIHUB_STAGE") != "1":

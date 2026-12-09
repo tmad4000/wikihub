@@ -132,7 +132,7 @@ def install_staging(app):
             key=session.get("wiki_browser_key")
             g.wiki_binding=bindings.read(key,current_user)
             if (key and (not g.wiki_binding or not bindings.active(ISSUER,remote.client_id,g.wiki_binding["receipt"]))) or (not key and os.environ.get("IDEAFLOW_REQUIRE_SESSION_STATUS")=="1"):
-                bindings.forget(key)
+                # This request may be in a read-only wiki checkout. The inactive receipt already denies identity.
                 session.clear()
                 logout_user()
                 g.wiki_binding=None
