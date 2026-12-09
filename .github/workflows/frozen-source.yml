@@ -1,0 +1,39 @@
+name: Frozen PostgreSQL source checks
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, gcp]
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: wikihub
+          POSTGRES_PASSWORD: wikihub
+          POSTGRES_DB: wikihub_test
+        options: >-
+          --health-cmd "pg_isready -U wikihub -d wikihub_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Run both frozen-source suites with private localhost and temp storage
+        env:
+          POSTGRES_ID: ${{ job.services.postgres.id }}
+        run: |
+          docker run --rm --network "container:$POSTGRES_ID" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --workdir /src \
+            -e PGUSER=wikihub -e PGPASSWORD=wikihub -e WIKIHUB_STORE=postgres \
+            -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 \
+            python:3.12-bookworm bash -eu -c '
+              git config --global user.name "WikiHub CI"
+              git config --global user.email ci@wikihub.md
+              python -m pip install --disable-pip-version-check -r requirements.txt
+              python tests/test_e2e.py
+              python tests/pg_read_concurrency.py
+            '
