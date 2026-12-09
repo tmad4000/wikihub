@@ -14,9 +14,10 @@ from app.models import User
 BASE = "https://wikihub.stg.ideaflow.page:9026"
 ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
 READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
-        "wiki.sidebar_json", "wiki.wiki_settings", "wiki.wiki_zip",
+        "wiki.sidebar_json", "wiki.wiki_settings", "wiki.wiki_zip", "api.get_account",
         "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "api.search_users", "api.list_grants", "api.shared_with_me", "api.wiki_history", "wiki.new_page", "wiki.edit_page", "auth.logout", "static"}
-WRITE = {"api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
+WRITE = {"api.update_wiki": "PATCH", "api.delete_wiki": "DELETE", "api.star_wiki": "POST", "api.unstar_wiki": "DELETE",
+         "api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
          "api.append_section": "POST", "api.revert_page": "POST", "api.share_wiki": "POST", "api.unshare": "DELETE", "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
 
 
@@ -76,7 +77,7 @@ def install_staging(app):
     app.register_blueprint(bp)
     @app.after_request
     def protect_search_cache(response):
-        if request.endpoint in ("wiki.sidebar_json","wiki.wiki_settings","wiki.wiki_zip","api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
+        if request.endpoint in ("api.get_account","api.get_wiki","wiki.sidebar_json","wiki.wiki_settings","wiki.wiki_zip","api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
             response.headers["Cache-Control"] = "private, no-store"
             response.vary.add("Cookie")
             response.vary.add("Authorization")
@@ -92,6 +93,12 @@ def install_staging(app):
         if WRITE.get(endpoint) == request.method:
             if request.headers.get("Origin") != BASE or not request.is_json:
                 abort(403)
+            if endpoint == "api.update_wiki":
+                data = request.get_json(silent=True)
+                if not isinstance(data, dict) or not data or set(data) - {"title", "description"}:
+                    return jsonify(error="Only title and description are editable on this staging origin"), 400
+                if any(value is not None and not isinstance(value, str) for value in data.values()):
+                    return jsonify(error="Invalid wiki metadata"), 400
             if endpoint in ("api.share_wiki", "api.unshare"):
                 data = request.get_json(silent=True)
                 if not isinstance(data, dict) or not isinstance(data.get("username"), str) or not data["username"] or data.get("email"):
