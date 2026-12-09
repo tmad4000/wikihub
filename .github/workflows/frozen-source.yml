@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17.6
         env:
           POSTGRES_USER: wikihub
           POSTGRES_PASSWORD: wikihub
@@ -44,8 +44,14 @@ jobs:
               git config --global user.name "WikiHub CI"
               git config --global user.email ci@wikihub.md
               python -m pip install --disable-pip-version-check -r requirements.txt
-              python tests/test_e2e.py
-              python tests/pg_read_concurrency.py
+              export PYTHONPATH=/src/tests:/src
+              export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
+              python -c "from test_e2e import setup; setup()"
+              python -c "from pathlib import Path; import psycopg2; db = psycopg2.connect(dbname=\"wikihub_test\", host=\"localhost\"); db.autocommit = True; db.cursor().execute(Path(\"app/staging_storage.sql\").read_text())"
+              suite_status=0
+              python tests/test_e2e.py || suite_status=1
+              PGOPTIONS="-c lock_timeout=1500ms" python tests/pg_read_concurrency.py || suite_status=1
+              exit "$suite_status"
             '
       - name: Remove this job's extracted sources
         if: always() && env.WIKI_SOURCE_DIR != ''
