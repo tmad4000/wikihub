@@ -14,6 +14,7 @@ from app.models import User
 BASE = "https://wikihub.stg.ideaflow.page:9026"
 ISSUER = "https://id.stg.ideaflow.page:9026/api/auth"
 READ = {"main.index", "main.explore", "wiki.user_profile", "wiki.wiki_index", "wiki.wiki_page",
+        "wiki.sidebar_json", "wiki.wiki_settings",
         "api.get_wiki", "api.list_pages", "api.read_page", "api.search_pages", "api.search_users", "api.list_grants", "api.shared_with_me", "api.wiki_history", "wiki.new_page", "wiki.edit_page", "auth.logout", "static"}
 WRITE = {"api.create_wiki": "POST", "api.create_page": "POST", "api.replace_page": "PUT",
          "api.append_section": "POST", "api.revert_page": "POST", "api.share_wiki": "POST", "api.unshare": "DELETE", "api.delete_page": "DELETE", "api.rename_wiki": "POST"}
@@ -75,7 +76,7 @@ def install_staging(app):
     app.register_blueprint(bp)
     @app.after_request
     def protect_search_cache(response):
-        if request.endpoint in ("api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
+        if request.endpoint in ("wiki.sidebar_json","wiki.wiki_settings","api.search_pages","api.wiki_history","api.list_grants","api.shared_with_me","wiki.edit_page","wiki.new_page"):
             response.headers["Cache-Control"] = "private, no-store"
             response.vary.add("Cookie")
             response.vary.add("Authorization")
