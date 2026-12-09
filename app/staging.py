@@ -39,7 +39,8 @@ def install_staging(app):
             abort(403)
         profile = remote.userinfo(token=token)
         if profile.get("sub") != subject or profile.get("email_verified") is not True or profile.get("email") not in (
-                "reader@staging.invalid","editor@staging.invalid"):
+                "reader@staging.invalid", "editor@staging.invalid",
+                "alice@staging.invalid", "bob@staging.invalid"):
             abort(403)
         params = {"issuer":ISSUER, "sub":subject}
         uid = db.session.execute(text("SELECT user_id FROM staging_members WHERE issuer=:issuer AND subject=:sub"),params).scalar()

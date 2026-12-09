@@ -197,11 +197,12 @@ def install(app, db):
     def begin_checkout():
         if request.endpoint in ("static", "wiki_stage.health", "wiki_stage.login"):
             return
-        # The original API records key use and consumes some challenges on GET.
-        # Only enrolled staging reads can use a read-only transaction.
-        writing = (os.environ.get("WIKIHUB_STAGE") != "1"
-                   or request.method not in ("GET", "HEAD")
-                   or request.endpoint == "wiki_stage.callback")
+        # An API key writes its usage timestamp. get_wiki may sync counters, and
+        # login callbacks consume challenges. Only audited GET handlers are pure.
+        ordinary_read = request.method in ("GET", "HEAD") and not request.headers.get("Authorization")
+        pure_page_read = request.endpoint in ("api.list_pages", "api.read_page")
+        enrolled_stage_read = os.environ.get("WIKIHUB_STAGE") == "1" and request.endpoint != "wiki_stage.callback"
+        writing = not (ordinary_read and (pure_page_read or enrolled_stage_read))
         begin(writing)
 
     @app.after_request
