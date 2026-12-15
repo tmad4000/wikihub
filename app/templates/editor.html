@@ -89,6 +89,7 @@
       {% endif %}
     </div>
     <div class="editor-actions">
+      {% if existing_page and page_path.endswith(".md") %}<a class="btn-sm btn-cancel" href="?mode=live" target="_blank" rel="noopener" title="Open the saved Markdown in a shared tab">Edit live ↗</a>{% endif %}
       {% if is_owner %}
       <div class="vis-dropdown">
         <button type="button" class="vis-trigger" onclick="this.nextElementSibling.classList.toggle('open')">
