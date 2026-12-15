@@ -104,7 +104,7 @@ def _normalize_page_path_param(page_path):
     return page_path_from_url_path(page_path)
 
 
-def _lookup_page(wiki_id, raw_page_path):
+def _lookup_page(wiki_id, raw_page_path, *, for_update=False):
     """Resolve a URL page-path segment to an existing Page row.
 
     Tries (in order, Gollum 5.0-style — exact match wins):
@@ -133,7 +133,12 @@ def _lookup_page(wiki_id, raw_page_path):
         if cand in seen:
             continue
         seen.add(cand)
-        page = Page.query.filter_by(wiki_id=wiki_id, path=cand).first()
+        query = Page.query.filter_by(wiki_id=wiki_id, path=cand)
+        if for_update:
+            # Serialize the If-Match check and subsequent write with live
+            # editing. Refresh any row already present in the identity map.
+            query = query.populate_existing().with_for_update()
+        page = query.first()
         if page:
             return page
     return None
@@ -1278,7 +1283,7 @@ def replace_page(owner, slug, page_path):
     if _is_wikihub_plumbing_path(normalized_page_path):
         return _reject_wikihub_plumbing_path()
 
-    page = _lookup_page(wiki.id, page_path)
+    page = _lookup_page(wiki.id, page_path, for_update=True)
     if not page:
         return {"error": "not_found", "message": "Page not found"}, 404
 
@@ -1359,7 +1364,7 @@ def patch_page(owner, slug, page_path):
     if _is_wikihub_plumbing_path(normalized_page_path):
         return _reject_wikihub_plumbing_path()
 
-    page = _lookup_page(wiki.id, page_path)
+    page = _lookup_page(wiki.id, page_path, for_update=True)
     if not page:
         return {"error": "not_found", "message": "Page not found"}, 404
 

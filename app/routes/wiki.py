@@ -2557,6 +2557,14 @@ def edit_page(username, slug, page_path):
     if not is_owner and not can_write(file_path, acl_rules, username_for_acl, page.visibility if page else None):
         return _render_permission_error(owner, wiki)
 
+    if request.args.get("mode") == "live":
+        if not page or not file_path.endswith(".md") or normalize_repo_path(file_path) != file_path:
+            abort(404)
+        if request.method == "POST":
+            from app.live_edit import sync
+            return sync(owner, wiki, page)
+        return render_template("live_edit.html", owner=owner, wiki=wiki, page=page)
+
     if request.method == "POST":
         content = request.form.get("content", "")
         new_path = request.form.get("path", "").strip()

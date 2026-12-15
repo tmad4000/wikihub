@@ -11730,6 +11730,115 @@ def _band_fixture(client, api_key):
     return h
 
 
+def test_live_markdown(client, api_key):
+    """wikihub-2cpm: two tabs, lost reply, interrupted commit, competing writers."""
+    import uuid
+    from unittest.mock import patch
+    from app.git_sync import read_file_from_repo, sync_page_to_repo
+
+    headers = _band_fixture(client, api_key)
+    url = '/@agent1/bands/notes/edit?mode=live'
+    api = '/api/v1/wikis/agent1/bands/pages/notes.md'
+    a, b = _band_browser(client.application), _band_browser(client.application)
+    shell = _band_req(a, 'get', url)
+    assert shell.status_code == 200 and 'live-edit.mjs' in shell.text
+    _assert_no_band(shell.text, 'live editor')
+    original = read_file_from_repo('agent1', 'bands', 'notes.md')
+    old_hash = _band_req(a, 'get', api).json['content_hash']
+
+    def send(tab, status=200, **data):
+        response = _band_req(tab, 'post', url, json={
+            'client': ('a' if tab is a else 'b') * 32, 'actor': '', **data,
+        })
+        assert response.status_code == status, response.status_code
+        _assert_no_band(response.text, 'live response')
+        return response.json
+
+    first = send(a, cursor=3)
+    second = send(b)
+    assert second['rev'] == first['rev']
+    assert list(second['peers'].values())[0]['cursor'] == 3
+    assert 'public outro' in first['body'] and 'visibility:' not in first['body']
+    suffix = '\n[[Page|alias]] ![[pic.png]] $x$ 🐈  \n'
+    edit = dict(rev=first['rev'], id=str(uuid.uuid4()), op=[len(first['body']), suffix])
+    accepted = send(a, **edit)
+    assert send(a, **edit)['changes'] == accepted['changes']
+    stale = send(b, **dict(edit, id=str(uuid.uuid4()), op=['other', len(first['body'])]))
+    assert stale['changes'] == accepted['changes']
+    assert read_file_from_repo('agent1', 'bands', 'notes.md') == original + suffix
+    assert _band_req(client, 'put', api, headers={**headers, 'If-Match': old_hash},
+                     json={'content': 'stale save'}).status_code == 409
+    n = len(first['body'] + suffix)
+    send(b, 409, rev=accepted['rev'], id=str(uuid.uuid4()), op=[n, '<!-- private -->hidden'])
+    send(b, 400, rev=accepted['rev'], id=str(uuid.uuid4()), op=[n + 1])
+    # Lose the worker after Git moves but before the mirror and DB commit.
+    retry = dict(rev=accepted['rev'], id=str(uuid.uuid4()), op=[n, 'recovered'])
+    with patch('app.live_edit.update_mirror_page', side_effect=RuntimeError('worker lost')):
+        try:
+            send(b, **retry)
+        except RuntimeError as exc:
+            assert str(exc) == 'worker lost'
+            db.session.rollback()
+        else:
+            raise AssertionError('fault did not interrupt the live save')
+    ack = send(b, **retry)
+    assert ack['changes'][0]['id'] == retry['id']
+    assert read_file_from_repo('agent1', 'bands', 'notes.md') == original + suffix + 'recovered'
+    mirror = read_file_from_repo('agent1', 'bands', 'notes.md', public=True)
+    _assert_no_band(mirror, 'live mirror')
+    assert mirror.endswith(suffix + 'recovered')
+
+    # A push lands between the editor read and CAS. Exercise the real bare
+    # repo while the editor holds the advisory lock that git pushes ignore.
+    from app.git_sync import _apply_repo_changes_once
+
+    def push_first(repo, *args, **kwargs):
+        assert _apply_repo_changes_once(
+            repo, [dict(action='write', path='notes.md', content=original + 'pushed')],
+            'Competing push', 'agent1', 'agent1@wikihub')
+        return _apply_repo_changes_once(repo, *args, **kwargs)
+
+    with patch('app.live_edit._apply_repo_changes_once', side_effect=push_first):
+        send(a, 409, rev=ack['rev'], id=str(uuid.uuid4()), op=[n + len('recovered'), 'late'])
+    send(a, 409, **dict(retry, rev=ack['rev']))
+    assert read_file_from_repo('agent1', 'bands', 'notes.md') == original + 'pushed'
+    assert _band_req(client, 'put', api, headers=headers,
+                     json={'content': original + 'API'}).status_code == 200
+    send(a, 409, **dict(retry, rev=ack['rev']))
+    assert send(b)['body'].endswith('API')
+    # Preserve YAML comments, quoting, CRLF, trailing spaces and mixed
+    # line endings. In particular, do not round-trip through a serializer.
+    raw = ("---\r\ntitle: 'Verbatim'  # keep\r\nvisibility: public-edit\r\n---\r\n"
+           "[[Page|Alias]]  \r\n![[embed.png]]\n~~~math\r\nx^2\r\n~~~")
+    assert _band_req(client, 'put', api, headers=headers, json={'content': raw}).status_code == 200
+    current = send(a)
+    send(a, rev=current['rev'], id=str(uuid.uuid4()), op=[len(current['body']), '!!'])
+    assert read_file_from_repo('agent1', 'bands', 'notes.md') == raw + '!!'
+    assert _band_req(client, 'put', api, headers=headers,
+                     json={'content': original, 'visibility': 'private'}).status_code == 200
+    denied = _band_req(a, 'post', url, json={'client': 'a'*32, 'actor': '', **retry})
+    assert denied.status_code in (401, 403)
+    _assert_no_band(denied.text, 'revoked live editor')
+    # An explicit grantee can still edit this now-private page. Revoking
+    # that grant in Git must stop their very next request, including a save.
+    editor = _band_browser(client.application, _BAND_STATE['bandeditor'])
+    actor = str(User.query.filter_by(username='bandeditor').one().id)
+    granted = send(editor, actor=actor)
+    grant = dict(actor=actor, rev=granted['rev'], id=str(uuid.uuid4()),
+                 op=[len(granted['body']), ' from grantee'])
+    send(editor, **grant)
+    stored = read_file_from_repo('agent1', 'bands', 'notes.md')
+    assert 'SECRETTOKEN' in stored and stored.endswith(' from grantee')
+    acl = read_file_from_repo('agent1', 'bands', '.wikihub/acl')
+    try:
+        sync_page_to_repo('agent1', 'bands', '.wikihub/acl', '* private\n')
+        send(editor, 403, **grant)
+        assert read_file_from_repo('agent1', 'bands', 'notes.md') == stored
+    finally:
+        sync_page_to_repo('agent1', 'bands', '.wikihub/acl', acl)
+    _band_fixture(client, api_key)
+
+
 def test_private_bands_owner_render(client, api_key):
     _band_fixture(client, api_key)
     owner = _band_browser(client.application, api_key)
@@ -13781,6 +13890,7 @@ def run_all():
             ("global activity rows avoid nested anchors", lambda: test_global_activity_rows_do_not_nest_anchors(client, key)),
             ("global activity pagination", lambda: test_activity_pagination(client, key)),
             ("anonymous search total filters normalized plumbing", lambda: test_anonymous_search_total_filters_normalized_plumbing(client, key)),
+            ("live Markdown sync and recovery (wikihub-2cpm)", lambda: test_live_markdown(client, key)),
             ("private bands: owner render + label (wikihub-oorq)", lambda: test_private_bands_owner_render(client, key)),
             ("private bands: anon reader surfaces stripped", lambda: test_private_bands_anon_reader_surfaces(client, key)),
             ("private bands: search + excerpt band-free", lambda: test_private_bands_search_and_excerpt(client, key)),
