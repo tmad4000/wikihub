@@ -1,4 +1,5 @@
 import difflib
+import hashlib
 import os
 import re
 import subprocess
@@ -12,6 +13,8 @@ from app.url_utils import page_path_from_url_path, url_path_from_page_path
 from flask_login import current_user
 
 from app import db
+from app.auth_utils import rate_limit_writes
+from app.contributions import contribution_mode, contribution_section
 from app.acl import can_read, can_write, grants_for_user, matches_serve_inline, normalize_page_visibility, resolve_grants, resolve_visibility
 from app.backlinks import get_backlinks_for_page
 from app.content_utils import (
@@ -25,7 +28,7 @@ from app.content_utils import (
 from app.discovery import discoverable_page_for_wiki, visible_wikis_for_owner
 from app.git_backend import _repo_path
 from app.private_bands import CONFLICT_MESSAGE, PrivateBandConflict, create_conflict_proposal, merge_into_bands
-from app.git_sync import RefUpdateConflict, RepoPathExists, read_file_for_viewer, read_file_from_repo, read_file_bytes_from_repo, list_files_in_repo, regenerate_public_mirror, remove_page_from_repo, sync_page_to_repo, update_mirror_page
+from app.git_sync import apply_repo_changes, RefUpdateConflict, RepoPathExists, read_file_for_viewer, read_file_from_repo, read_file_bytes_from_repo, list_files_in_repo, regenerate_public_mirror, remove_page_from_repo, sync_page_to_repo, update_mirror_page
 from app.page_utils import content_page_path_filter, is_content_page_path, is_wikihub_plumbing_path, normalize_repo_path
 from app.models import (
     Page,
@@ -2503,12 +2506,56 @@ def wiki_page(username, slug, page_path):
         json_ld_author=owner.display_name or owner.username,
         sibling_wikis=siblings,
         page_grants=page_grants,
+        contribution_mode=contribution_mode(owner, wiki, page) if user_can_edit else None,
         user_can_edit=user_can_edit,
         pending_proposals_count=pending_proposals_count,
     ), 200, {
         "Vary": "Accept",
         "Link": f'</@{owner.username}/{wiki.slug}/{md_url_path}>; rel="alternate"; type="text/markdown"',
     }
+
+
+@wiki_bp.route("/@<username>/<slug>/-/contribute/<int:page_id>", methods=["POST"])
+@rate_limit_writes()
+def contribute(username, slug, page_id):
+    owner, wiki, _ = _get_owner_and_wiki_or_404(username, slug)
+    page = Page.query.filter_by(wiki_id=wiki.id, id=page_id).with_for_update().first()
+    mode = contribution_mode(owner, wiki, page)
+    if not mode:
+        abort(404)
+    rules = load_acl_rules(owner.username, wiki.slug)
+    if not can_write(page.path, rules, None, page.visibility):
+        abort(403)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("mode") != mode:
+        return jsonify(message="The form changed. Reload before posting."), 409
+    try:
+        section = contribution_section(data, mode, utcnow().date().isoformat())
+    except ValueError as exc:
+        return jsonify(message=str(exc)), 400
+
+    original = read_file_from_repo(owner.username, wiki.slug, page.path)
+    if not original or hashlib.sha256(original.encode()).hexdigest() != page.content_hash:
+        return jsonify(message="The page changed. Reload before posting."), 409
+    if "\n" + section + "\n" in "\n" + original + "\n":
+        return jsonify(published=True)
+    updated = original + "\n\n" + section
+    update_page_metadata(page, updated)
+    db.session.flush()
+    refresh_wikilinks_for_page(page, updated)
+    try:
+        written = apply_repo_changes(owner.username, wiki.slug, [{
+            "action": "write", "path": page.path, "expected_content": original,
+            "content": updated,
+        }], f"Append contribution to {page.path}", author_name="anonymous", author_email="anon@wikihub")
+    except RefUpdateConflict:
+        written = False
+    if not written:
+        db.session.rollback()
+        return jsonify(message="The page changed. Please try again."), 409
+    update_mirror_page(owner.username, wiki.slug, page.path, rules)
+    db.session.commit()
+    return jsonify(published=True)
 
 
 @wiki_bp.route("/@<username>/<slug>/preview", methods=["POST"])

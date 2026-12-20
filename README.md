@@ -372,3 +372,28 @@ Run `python tests/test_connector.py` with the dedicated
 covering private data, private bands, granted writes, read-only denial,
 concurrent replay across app instances, suspended users and existing key
 compatibility. Never point this resettable fixture at a production database.
+
+## Mobile contributions
+
+Add YAML fields to an existing Markdown page with public-edit or unlisted-edit visibility.
+
+~~~yaml
+contributions: asks
+contribution_question: "What could someone in our community help you with?"
+~~~
+
+Use "list" for a general collection or "false" (YAML boolean) to disable the form. The question is optional.
+The Radical Asking page at @jacobcole/jacobcole/friends-asks defaults to the asks template.
+This form only appends. Anyone with edit access still has the regular editor.
+Names are self-reported. Each submission adds a heading and 1–100 dated bullets (UTC).
+
+Link to the form with #contribute. For a short prefill, use
+#contribute?name=Alex&items=Find%20a%20mentor%0AMeet%20a%20designer.
+Only put shareable text in a link. For large lists, paste one item per line.
+The contributor must review the draft and press Publish. Drafting and matching prompts
+use the clipboard. No AI account or connector is required to post.
+
+Run the server tests with the isolated database described in AGENTS.md. For the browser
+smoke test, start an isolated local development server with test signup enabled and run
+BASE_URL=http://127.0.0.1:8734 node tests/browser/contributions.cjs with Playwright
+on the Node module path. This creates a disposable account and page.
