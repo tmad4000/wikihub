@@ -2,6 +2,7 @@
 {% set noun = "asks" if asks else "entries" %}
 <style>
 .contribute { scroll-margin-top: 60px; margin: 12px 0 28px; padding: 20px 0; border-block: 1px solid var(--border-default); }
+.contribute [data-return] { margin-bottom: 12px; }
 .contribute h2 { font-size: clamp(1.55rem,4vw,2rem); letter-spacing: -.04em; line-height: 1.15; }
 .contribute p { color: var(--text-secondary); margin: 8px 0 14px; font-size: .94rem; }
 .contribute .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -17,6 +18,7 @@
 </style>
 <section class="contribute" id="contribute" data-mode="{{ contribution_mode }}"
          data-url="/@{{ owner.username }}/{{ wiki.slug }}/-/contribute/{{ page.id }}">
+  <button type="button" data-return hidden>← Back to page</button>
   <h2 tabindex="-1">{{ "Radical Asking" if asks else "Add to this page" }}</h2>
   {% set question = page.frontmatter_json.get("contribution_question") if page.frontmatter_json else none %}
   <p>{{ question if question is string and question else "What could someone here help you with? Share one ask or bring a list of 50." if asks else "Add a list under your name. The original text stays in place." }}</p>
@@ -56,4 +58,4 @@
   </div>
   <small hidden>WikiHub · {{ app_version }}</small>
 </section>
-<script src="{{ url_for('static', filename='contribute.js') }}" defer></script>
+<script src="{{ url_for('static', filename='contribute.js', v=app_version) }}" defer></script>

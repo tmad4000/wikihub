@@ -10,19 +10,55 @@
   const post = get('[data-post]');
   let draft;
 
-  function show(state) {
+  const match = get('[data-match]');
+  const hashes = {edit: '#contribute', guide: '#contribute-guide',
+    review: '#contribute-review', match: '#contribute-match'};
+  const labels = {edit: 'Add ' + (mode === 'asks' ? 'asks' : 'entries'),
+    guide: 'Draft with ChatGPT', review: 'Review draft', match: 'Find someone I can help'};
+  let current = 'start';
+
+  function show(state, scroll = true) {
+    current = state;
+    get('[data-return]').hidden = state === 'start' || state === 'done';
     get('[data-start]').hidden = state !== 'start';
-    if (get('[data-match]')) get('[data-match]').hidden = state !== 'start';
+    if (match) {
+      match.hidden = !['start', 'match'].includes(state);
+      match.open = state === 'match';
+    }
     get('[data-guide]').hidden = state !== 'guide';
     form.hidden = !['guide', 'edit'].includes(state);
     get('[data-review]').hidden = state !== 'review';
     get('[data-done]').hidden = state !== 'done';
     get('small').hidden = state === 'start';
     notice.hidden = true;
-    document.title = state === 'start' ? title : get('h2').textContent + ' · ' + title;
+    document.title = state === 'start' ? title : (labels[state] || 'Published') + ' · ' + title;
+    if (!scroll) return;
     get('h2').focus({preventScroll: true});
     panel.scrollIntoView({block: 'start'});
   }
+
+  // Keep a single history entry for the whole draft. Never store its contents.
+  function openPanel(state) {
+    if (current === 'start') {
+      history.pushState({contribution: true}, '', hashes[state]);
+    } else {
+      history.replaceState(history.state, '', hashes[state]);
+    }
+    show(state);
+  }
+
+  function closePanel() {
+    if (history.state?.contribution) return history.back();
+    // A direct link may have come from a different website.
+    history.replaceState(history.state, '', location.pathname + location.search);
+    show('start');
+  }
+  get('[data-return]').onclick = closePanel;
+  if (match) match.querySelector('summary').onclick = event => {
+    event.preventDefault();
+    if (match.open) closePanel();
+    else openPanel('match');
+  };
 
   const prompt = get('[data-guide] textarea');
   prompt.value = (mode === 'asks'
@@ -32,7 +68,7 @@
   const target = location.origin + location.pathname + '#contribute';
   prompt.value += ' After the block, include a link labelled “Review on WikiHub” to ' + target +
     '. For up to five short items, prefill it by appending ?items= followed by the URL-encoded list with %0A between items. For longer lists leave the link unchanged and remind me to copy and paste the block.';
-  get('[data-help]').onclick = () => show('guide');
+  get('[data-help]').onclick = () => openPanel('guide');
   async function copyPrompt(event) {
     const prompt = event.currentTarget.closest('[data-match], [data-guide]').querySelector('textarea');
     const button = event.currentTarget;
@@ -46,9 +82,9 @@
   }
   get('[data-copy]').onclick = copyPrompt;
   if (get('[data-match-copy]')) get('[data-match-copy]').onclick = copyPrompt;
-  get('[data-add]').onclick = () => { show('edit'); name.focus(); };
-  get('[data-back]').onclick = () => show('edit');
-  get('[data-cancel]').onclick = () => show('start');
+  get('[data-add]').onclick = () => openPanel('edit');
+  get('[data-back]').onclick = () => openPanel('edit');
+  get('[data-cancel]').onclick = closePanel;
   get('[data-reload]').onclick = () => location.reload();
 
   function error(message) {
@@ -72,7 +108,7 @@
       li.textContent = text;
       return li;
     }));
-    show('review');
+    openPanel('review');
   };
   post.onclick = async () => {
     post.disabled = get('[data-back]').disabled = true;
@@ -86,6 +122,10 @@
       const result = await response.json();
       if (!response.ok || !result.published)
         return error(result.message || 'Could not publish. Your draft is still here.');
+      draft = null;
+      form.reset();
+      if (current === 'start') return location.reload();
+      history.replaceState(null, '', location.pathname + location.search);
       show('done');
     } catch {
       error('Could not confirm publication. Check the page before retrying. Your draft is still here.');
@@ -95,15 +135,20 @@
   };
 
   // Fragments stay client-side. Opening a link never sends a contribution.
-  function prefill() {
+  function restore() {
+    let state = Object.keys(hashes).find(key => hashes[key] === location.hash);
     if (location.hash.startsWith('#contribute?')) {
       const params = new URLSearchParams(location.hash.slice('#contribute?'.length));
       name.value = params.get('name') || '';
       list.value = params.get('asks') || params.get('items') || '';
-      history.replaceState(history.state, '', location.pathname + location.search);
-      show('edit');
-    } else if (location.hash === '#contribute') show('edit');
+      state = 'edit';
+    }
+    if (state === 'review' && !draft) state = 'edit';
+    if (state === 'match' && !match) state = 'edit';
+    if (state && location.hash !== hashes[state])
+      history.replaceState(history.state, '', hashes[state]);
+    if (state || current !== 'start') show(state || 'start', !location.hash || !!state);
   }
-  window.addEventListener('hashchange', prefill);
-  prefill();
+  window.addEventListener('hashchange', restore);
+  restore();
 })();
