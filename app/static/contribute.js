@@ -10,6 +10,7 @@
   const post = get('[data-post]');
   let draft;
 
+  const toggleGuide = get('[data-toggle-guide]');
   const match = get('[data-match]');
   const hashes = {edit: '#contribute', guide: '#contribute-guide',
     review: '#contribute-review', match: '#contribute-match'};
@@ -25,6 +26,9 @@
       match.hidden = !['start', 'match'].includes(state);
       match.open = state === 'match';
     }
+    toggleGuide.hidden = !['edit', 'guide'].includes(state);
+    toggleGuide.textContent = state === 'guide' ? 'Hide ChatGPT prompt' : 'Draft with ChatGPT';
+    toggleGuide.setAttribute('aria-expanded', String(state === 'guide'));
     get('[data-guide]').hidden = state !== 'guide';
     form.hidden = !['guide', 'edit'].includes(state);
     get('[data-review]').hidden = state !== 'review';
@@ -68,6 +72,10 @@
   const target = location.origin + location.pathname + '#contribute';
   prompt.value += ' After the block, include a link labelled “Review on WikiHub” to ' + target +
     '. For up to five short items, prefill it by appending ?items= followed by the URL-encoded list with %0A between items. For longer lists leave the link unchanged and remind me to copy and paste the block.';
+  toggleGuide.onclick = () => {
+    openPanel(current === 'guide' ? 'edit' : 'guide');
+    toggleGuide.focus({preventScroll: true});
+  };
   get('[data-help]').onclick = () => openPanel('guide');
   async function copyPrompt(event) {
     const prompt = event.currentTarget.closest('[data-match], [data-guide]').querySelector('textarea');

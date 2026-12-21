@@ -39,6 +39,15 @@ async function run() {
     await page.goBack();
     await page.click('[data-add]');
     assert.equal(page.url(), url + '#contribute');
+    await page.fill('#contrib-name', 'Sam');
+    await page.fill('#contrib-items', 'Keep this draft');
+    await page.getByRole('button', {name: 'Draft with ChatGPT'}).click();
+    assert.equal(page.url(), url + '#contribute-guide');
+    assert(await page.locator('[data-guide]').isVisible());
+    await page.getByRole('button', {name: 'Hide ChatGPT prompt'}).click();
+    assert.equal(page.url(), url + '#contribute');
+    assert.equal(await page.inputValue('#contrib-name'), 'Sam');
+    assert.equal(await page.inputValue('#contrib-items'), 'Keep this draft');
     await page.goBack();
     await page.waitForSelector('[data-add]');
     assert.equal(page.url(), url);

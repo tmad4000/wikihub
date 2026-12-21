@@ -34,7 +34,8 @@
     <button data-match-copy>Copy matching prompt</button>
   </details>
   {% endif %}
-  <div data-guide hidden>
+  <button type="button" data-toggle-guide hidden aria-controls="contrib-guide" aria-expanded="false">Draft with ChatGPT</button>
+  <div id="contrib-guide" data-guide hidden>
     <p>Copy this prompt into ChatGPT. Review the result, then paste the list below.</p>
     <textarea aria-label="Prompt for ChatGPT" readonly rows="4"></textarea>
     <div class="actions"><button data-copy>Copy prompt</button><a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">Open ChatGPT ↗</a></div>
