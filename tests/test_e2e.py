@@ -13466,11 +13466,16 @@ def test_assistant_draft_review_followups(app, client, key):
         else:
             raise AssertionError("expected the simulated crash")
     db.session.rollback()
+    atomic = os.environ.get("WIKIHUB_STORE") == "postgres"
     with repository_transaction(writing=False):
-        assert git_sync.read_file_from_repo("agent1", "draft-rev", "recovered.md") is not None
+        git_copy = git_sync.read_file_from_repo("agent1", "draft-rev", "recovered.md")
+        assert (git_copy is None) == atomic, "PostgreSQL rolls both writes back on crash"
     assert _page_row(*D, "recovered.md") is None
     r = _draft_post(owner, *D, form)
-    assert r.status_code == 200 and r.get_json()["recovered"] is True and r.get_json()["created"] is False, r.get_data(as_text=True)
+    if atomic:
+        assert r.status_code == 201 and r.get_json()["created"] is True, r.get_data(as_text=True)
+    else:
+        assert r.status_code == 200 and r.get_json()["recovered"] is True and r.get_json()["created"] is False, r.get_data(as_text=True)
     assert _page_row(*D, "recovered.md").author == "agent1"
     r = _draft_post(owner, *D, form)
     assert r.status_code == 200 and r.get_json()["created"] is False
