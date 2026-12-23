@@ -2,20 +2,39 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>{% block title %}wikihub{% endblock %}</title>
 <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
 <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
+
+<!-- PWA / iOS Add-to-Home-Screen polish -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="wikihub">
+<meta name="application-name" content="wikihub">
+<meta name="theme-color" content="#0f0e0c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf7f1" media="(prefers-color-scheme: light)">
+<link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='icons/apple-touch-icon-180.png') }}">
 <link rel="apple-touch-icon" href="{{ url_for('static', filename='favicon.svg') }}">
 <!-- agent discovery: point AI agents at plain-markdown + LLM index. wikihub-5764 -->
 <link rel="alternate" type="text/markdown" href="/AGENTS.md" title="Agent setup (markdown)">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="LLM index">
 <meta property="og:title" content="{% block og_title %}{{ self.title() }}{% endblock %}">
 <meta property="og:description" content="{% block og_desc %}GitHub for LLM wikis. Publish markdown knowledge bases in seconds.{% endblock %}">
-<meta property="og:type" content="website">
+<meta property="og:type" content="{% block og_type %}website{% endblock %}">
 <meta property="og:site_name" content="wikihub">
-<meta name="description" content="{% block meta_desc %}GitHub for LLM wikis. Publish markdown knowledge bases in seconds.{% endblock %}">
+{% if og_url %}<meta property="og:url" content="{{ og_url }}">
+{% endif %}{% if og_image %}<meta property="og:image" content="{{ og_image }}">
+{% endif %}<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="{{ self.og_title() }}">
+<meta name="twitter:description" content="{{ self.og_desc() }}">
+{% if request.environ.get('wikihub.noindex') %}<meta name="robots" content="noindex">
+{% endif %}{% set _curation = request.environ.get('wikihub.curation') %}{% if _curation %}<!--wikihub-curation-->{% if request.environ.get('wikihub.curation_noindex') and not request.environ.get('wikihub.noindex') %}<meta name="robots" content="noindex">
+{% endif %}<meta name="wikihub:curation" content="{{ request.environ.get('wikihub.curation_meta') }}"><!--/wikihub-curation-->
+{% endif %}<meta name="description" content="{% block meta_desc %}GitHub for LLM wikis. Publish markdown knowledge bases in seconds.{% endblock %}">
 {% include '_theme.html' %}
+{% include '_analytics.html' %}
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -27,6 +46,10 @@
 /* Theme tokens live in _theme.html (included above). This <style> block
    holds base-layout rules only. Colors must come from tokens. */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { /* iOS notch / home-indicator safe areas */
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
 body {
   font-family: var(--font-body);
   font-size: 16px;
@@ -34,6 +57,19 @@ body {
   color: var(--text-primary);
   background: var(--bg-base);
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+/* Mobile touch targets — Apple HIG minimum 44px */
+@media (pointer: coarse), (max-width: 640px) {
+  button, .action-btn, .action-btn-mini, .nav-link, .sidebar-item {
+    min-height: 40px;
+  }
+  /* Stop iOS Safari from auto-zooming into form inputs whose font-size <16px */
+  input, textarea, select { font-size: 16px; }
+}
+/* Standalone PWA mode: pad the top so content clears the iOS status bar */
+@media (display-mode: standalone) {
+  .nav { padding-top: env(safe-area-inset-top); height: calc(56px + env(safe-area-inset-top)); }
 }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -44,19 +80,110 @@ a:hover { text-decoration: underline; }
   border-bottom: 1px solid var(--border-default);
   padding: 0 16px; height: 56px;
   display: flex; align-items: center; gap: 16px;
+  flex-wrap: nowrap;
 }
 .nav-logo {
   font-family: var(--font-mono); font-weight: 500;
   font-size: 1.0625rem; text-decoration: none; line-height: 1;
+  white-space: nowrap; flex-shrink: 0;
 }
 .nav-logo .bracket { color: var(--text-tertiary); }
 .nav-logo .wordmark { color: var(--text-primary); }
-.nav-spacer { flex: 1; }
-.nav-link { color: var(--text-tertiary); font-size: 0.875rem; text-decoration: none; }
+.nav-spacer { flex: 1; min-width: 0; }
+.nav-link { color: var(--text-tertiary); font-size: 0.875rem; text-decoration: none; white-space: nowrap; flex-shrink: 0; }
 .nav-link:hover { color: var(--text-primary); text-decoration: none; }
+/* wikihub-gnat: keep the top bar on one aligned row at phone widths. Below
+   480px tighten spacing/type and collapse Explore into the hamburger so the
+   remaining controls (logo, search, hamburger, theme, Sign in) never wrap. */
+@media (max-width: 480px) {
+  .nav { gap: 10px; padding: 0 12px; }
+  .nav-link { font-size: 0.8125rem; }
+  .nav-hide-narrow { display: none; }
+}
+/* wikihub-m0pr: on a user/wiki/custom host the left slot is the site's own
+   identity (links to "/" = that site's home); the platform is a small mark. */
+.nav-site {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+  color: var(--text-primary); text-decoration: none; flex-shrink: 1;
+}
+.nav-site:hover { text-decoration: none; color: var(--text-primary); }
+.nav-site:hover .nav-site-title { color: var(--accent); }
+.nav-site svg { flex-shrink: 0; color: var(--text-tertiary); }
+.nav-site-title { font-weight: 600; font-size: 0.9375rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 32ch; }
+.nav-site-host { font-family: var(--font-mono); font-size: 0.6875rem; color: var(--text-muted); white-space: nowrap; }
+@media (max-width: 767px) { .nav-site-host { display: none; } }
+.nav-platform-mark { font-family: var(--font-mono); font-size: 0.8125rem; color: var(--text-tertiary); text-decoration: none; white-space: nowrap; flex-shrink: 0; }
+.nav-platform-mark .bracket { color: var(--text-muted); }
+.nav-platform-mark:hover { color: var(--text-primary); text-decoration: none; }
+.nav-account-group { padding: 6px 12px 2px; font-size: 0.6875rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); }
 .nav-agents { color: var(--accent); font-weight: 500; font-family: var(--font-mono); font-size: 0.8125rem; }
 .nav-agents:hover { color: var(--accent-hover); }
-@media (max-width: 640px) { .nav-hide-mobile { display: none; } }
+/* wikihub-pz27: hide secondary nav links below 1024px (covers iPad portrait
+   768px + smaller). A hamburger (.nav-menu-toggle) surfaces them in a panel. */
+@media (max-width: 1024px) { .nav-hide-mobile { display: none; } }
+
+/* wikihub-pz27: mobile hamburger */
+.nav-menu-toggle {
+  display: none;
+  align-items: center; justify-content: center;
+  min-width: 44px; min-height: 44px;
+  padding: 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.nav-menu-toggle:hover, .nav-menu-toggle[aria-expanded="true"] {
+  color: var(--text-primary);
+  border-color: var(--border-default);
+  background: var(--accent-subtle);
+}
+@media (max-width: 1024px) {
+  .nav-menu-toggle { display: inline-flex; }
+}
+.nav-mobile-menu {
+  position: fixed; inset: 0; z-index: 300;
+}
+.nav-mobile-menu[hidden] { display: none; }
+.nav-mobile-backdrop {
+  position: absolute; inset: 0;
+  background: var(--scrim);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+.nav-mobile-menu.open .nav-mobile-backdrop { opacity: 1; }
+.nav-mobile-panel {
+  position: absolute; top: 0; right: 0; bottom: 0;
+  width: min(320px, 85vw);
+  background: var(--bg-elevated);
+  border-left: 1px solid var(--border-emphasis);
+  padding: 16px 12px;
+  padding-top: calc(16px + env(safe-area-inset-top));
+  display: flex; flex-direction: column; gap: 4px;
+  transform: translateX(100%);
+  transition: transform 0.2s ease;
+  box-shadow: -8px 0 24px rgba(0,0,0,0.25);
+}
+.nav-mobile-menu.open .nav-mobile-panel { transform: translateX(0); }
+.nav-mobile-close {
+  align-self: flex-end;
+  min-width: 44px; min-height: 44px;
+  padding: 10px; margin-bottom: 8px;
+  background: transparent; border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm); color: var(--text-secondary); cursor: pointer;
+}
+.nav-mobile-close:hover { color: var(--text-primary); border-color: var(--border-emphasis); }
+.nav-mobile-item {
+  display: flex; align-items: center;
+  min-height: 44px; padding: 12px 14px;
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  text-decoration: none;
+  border-radius: var(--radius-sm);
+}
+.nav-mobile-item:hover { background: var(--accent-subtle); text-decoration: none; }
+.nav-mobile-item-danger { color: var(--color-error-soft); }
 .nav-account {
   position: relative;
   display: flex;
@@ -172,14 +299,22 @@ a:hover { text-decoration: underline; }
 }
 @media (min-width: 640px) { .nav { padding: 0 24px; } }
 
+/* wikihub-31s3: search must be reachable at every viewport size, including
+   phones. Default display:flex so it shows on mobile too. On narrow viewports
+   we collapse the label + ⌘K kbd via .search-label-text so only the icon
+   shows. */
 .search-trigger {
-  display: none; align-items: center; gap: 6px; padding: 6px 12px;
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
   -webkit-appearance: none; appearance: none;
   background: var(--search-trigger-bg) !important; border: 1px solid var(--control-border);
   border-radius: var(--radius-sm); color: var(--text-muted); cursor: pointer;
-  font-size: 0.75rem; font-family: var(--font-body); min-height: 32px;
+  font-size: 0.75rem; font-family: var(--font-body); min-height: 40px; min-width: 40px;
 }
-@media (min-width: 640px) { .search-trigger { display: flex; } }
+@media (max-width: 639px) {
+  .search-trigger .search-label-text { display: none; }
+  .search-trigger kbd { display: none; }
+  .search-trigger { padding: 6px 10px; }
+}
 .search-trigger:hover { border-color: var(--border-emphasis); color: var(--text-secondary); }
 .search-trigger kbd { font-family: var(--font-mono); font-size: 0.625rem; background: var(--bg-elevated); padding: 1px 4px; border-radius: 3px; border: 1px solid var(--border-default); }
 
@@ -194,14 +329,35 @@ a:hover { text-decoration: underline; }
 .search-modal.open { display: block; }
 @media (max-width: 767px) {
   .search-modal.open { top: 0; left: 0; right: 0; bottom: 0; transform: none; width: 100%; max-width: none; border-radius: 0; max-height: 100vh; }
+  /* Make results area fill the remaining viewport on mobile so the user can
+     reach all results above the keyboard. wikihub-zlgt. */
+  .search-modal.open #search-results { max-height: calc(100vh - 120px); }
 }
-.search-input {
-  width: 100%; padding: 16px 20px; border: none; outline: none;
-  background: transparent; color: var(--text-primary);
-  font-size: 1.125rem; font-family: var(--font-body);
+/* wikihub-zlgt: header row holds the input + close button side-by-side */
+.search-modal-header {
+  display: flex; align-items: stretch;
   border-bottom: 1px solid var(--border-default);
 }
+.search-input {
+  flex: 1 1 auto; min-width: 0;
+  padding: 16px 20px; border: none; outline: none;
+  background: transparent; color: var(--text-primary);
+  font-size: 1.125rem; font-family: var(--font-body);
+}
 .search-input::placeholder { color: var(--text-muted); }
+/* wikihub-zlgt fix #1: visible close button with 44x44 touch target */
+.search-close {
+  flex: 0 0 auto;
+  width: 44px; height: 44px; min-width: 44px;
+  align-self: center; margin-right: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: none; cursor: pointer;
+  color: var(--text-muted); font-size: 1.5rem; line-height: 1;
+  border-radius: var(--radius-md);
+  padding: 0;
+}
+.search-close:hover { color: var(--text-primary); background: var(--bg-base); }
+.search-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .search-scope {
   display: none; align-items: center; gap: 6px; padding: 4px 12px;
   font-size: 0.75rem; color: var(--text-tertiary);
@@ -273,10 +429,23 @@ a:hover { text-decoration: underline; }
 
 /* .theme-toggle styles live in _theme.html */
 
+/* Owner-only private bands (HTML-comment markers in the page source). Only the
+   wiki owner ever receives this markup; everyone else gets the band stripped
+   server-side. Border, not shadow; no tint so it prints cleanly. */
+.private-band { border-left: 2px solid var(--color-private); padding-left: 14px; margin: 1.25em 0; }
+.private-band-label {
+  display: inline-flex; align-items: center; gap: 5px; margin-bottom: 4px;
+  font-family: var(--font-mono); font-size: 0.6875rem; font-weight: 500;
+  text-transform: uppercase; letter-spacing: 0.04em; color: var(--color-private);
+}
+.private-band > .private-band-label + * { margin-top: 6px; }
+.toc-private { color: var(--color-private); }
+
 {% block extra_css %}{% endblock %}
 </style>
 {% block head %}{% endblock %}
 <meta name="csrf-token" content="{{ csrf_token() }}">
+<script defer src="https://analytics.ideaflow.app/ideaflow.js" data-product="wikihub" data-respect-dnt="true" data-privacy="strict"></script>
 </head>
 <body>
 {% include '_nav.html' %}
@@ -305,18 +474,78 @@ a:hover { text-decoration: underline; }
 </style>
 {% endif %}
 
-<div class="search-overlay" id="search-overlay"></div>
-<div class="search-modal" id="search-modal"{% if current_user and current_user.is_authenticated %} data-username="{{ current_user.username }}"{% endif %}>
-  <input type="text" class="search-input" id="search-input" placeholder="Search wikis..." autocomplete="off">
-  <div class="search-scope" id="search-scope"></div>
-  <div id="search-results"></div>
+{% if _curation %}<!--wikihub-curation-->
+{# wikihub-f3b7: enforcement of a curation judgement. Server-rendered (so noindex and the
+   notice exist without JS); readers may dismiss it, per judgement id, in localStorage.
+   The wikihub-curation markers let app.curation.after_response strip all of it from
+   denied/error responses (status >= 400): a judgement must not leak to a viewer who
+   cannot read the page. #}
+{% set _neg = _curation.negative %}{% set _pos = _curation.positive %}
+{% set _base = (config.get('BASE_URL') or '').rstrip('/') %}
+{% set _is_subject_owner = current_user and current_user.is_authenticated and current_user.username == request.environ.get('wikihub.curation_owner') %}
+<div class="curation-notice" role="note" aria-label="Curation notice"
+     data-curation="{{ request.environ.get('wikihub.curation_meta') }}"
+     data-curation-ids="{{ [_neg.id if _neg else None, _pos.id if _pos else None] | select | join(',') }}">
+  {% if _neg %}
+  <div class="curation-line curation-line--negative">
+    <span><strong>Curated against: {{ _neg.label }}</strong> by {{ _neg.curator }}, for {{ _neg.scope_description }}.
+      Still readable; not recommended by WikiHub.</span>
+    {# absolute: on user/wiki subdomains a bare /curation would resolve to a wiki named "curation" #}
+    <a href="{{ _base }}/curation#{{ _neg.reason }}">Why?</a>
+    {% if _neg.reply_url %}<a href="{{ _neg.reply_url }}" rel="nofollow ugc">Owner's reply</a>{% endif %}
+    <a href="{{ _base }}/curation?judgement={{ _neg.id }}#reply">{% if _is_subject_owner %}Reply or appeal{% else %}How owners reply{% endif %}</a>
+  </div>
+  {% endif %}
+  {% if _pos %}
+  <div class="curation-line curation-line--positive">
+    <span><strong>{{ _pos.label | capitalize }}</strong> by {{ _pos.curator }}, for {{ _pos.scope_description }}.</span>
+    <a href="{{ _base }}/curation#{{ _pos.reason }}">About</a>
+  </div>
+  {% endif %}
+  {% if _is_subject_owner and _neg %}
+  <div class="curation-line curation-line--owner">This judgement is about your content. Nothing was removed. Reply or appeal and an editor will review it; judgement #{{ _neg.id }}.</div>
+  {% endif %}
+  <button type="button" class="curation-dismiss" aria-label="Dismiss curation notice" title="Dismiss">&times;</button>
 </div>
+<style>
+.curation-notice {
+  position: relative; padding: 0.4rem 2.5rem 0.4rem 1rem; font-size: 0.8125rem; line-height: 1.45;
+  background: var(--bg-elevated); color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-default, var(--bg-overlay));
+}
+.curation-line { display: flex; gap: 0.75rem; align-items: baseline; justify-content: center; flex-wrap: wrap; padding: 0.1rem 0; }
+.curation-line strong { font-weight: 600; color: var(--text-primary); }
+.curation-line a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.curation-line--positive strong { color: var(--accent); }
+.curation-line--owner { color: var(--text-tertiary); }
+.curation-dismiss {
+  position: absolute; right: 0.5rem; top: 0.3rem; background: transparent; border: 0; color: inherit;
+  font: inherit; font-size: 1rem; line-height: 1; padding: 0.2rem 0.4rem; cursor: pointer; border-radius: 3px;
+}
+.curation-dismiss:hover, .curation-dismiss:focus-visible { background: var(--bg-overlay); }
+</style>
+<script>
+(function () {
+  var el = document.querySelector('.curation-notice');
+  if (!el) return;
+  var key = 'wikihub-curation-dismissed:' + el.getAttribute('data-curation-ids');
+  try { if (localStorage.getItem(key)) { el.hidden = true; return; } } catch (e) {}
+  var btn = el.querySelector('.curation-dismiss');
+  if (btn) btn.addEventListener('click', function () {
+    el.hidden = true;
+    try { localStorage.setItem(key, '1'); } catch (e) {}
+  });
+})();
+</script>
+<!--/wikihub-curation-->{% endif %}
+
+{% include '_search_modal.html' %}
 
 {% block body %}{% endblock %}
 
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/highlight.min.js"></script>
 <script>
 (function(){var m=document.querySelector('meta[name="csrf-token"]');if(!m)return;var F=window.fetch;window.fetch=function(u,o){o=o||{};var mt=(o.method||'GET').toUpperCase();if(mt!=='GET'&&mt!=='HEAD'){var s=typeof u==='string'?u:u.url||'';if(!s.startsWith('/api/')){o.headers=o.headers||{};if(o.headers instanceof Headers){if(!o.headers.has('X-CSRFToken'))o.headers.set('X-CSRFToken',m.content)}else{if(!o.headers['X-CSRFToken'])o.headers['X-CSRFToken']=m.content}}}return F.call(this,u,o)}})();
 document.addEventListener('DOMContentLoaded', () => {
@@ -750,10 +979,92 @@ document.addEventListener('DOMContentLoaded', () => {
 })();
 </script>
 <script>
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/static/sw.js', { scope: '/' });
-}
+// PWA: register service worker, handle "new version available", offer "Add to Home Screen"
+(function() {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function() {
+      navigator.serviceWorker.register('/static/sw.js', { scope: '/' })
+        .then(function(reg) {
+          // Check for updates whenever the user returns to the tab
+          document.addEventListener('visibilitychange', function() {
+            if (document.visibilityState === 'visible') reg.update();
+          });
+          reg.addEventListener('updatefound', function() {
+            var nw = reg.installing;
+            if (!nw) return;
+            nw.addEventListener('statechange', function() {
+              if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+                // New version waiting — auto-activate on next nav
+                nw.postMessage('SKIP_WAITING');
+              }
+            });
+          });
+        })
+        .catch(function(){});
+    });
+  }
+
+  // Add-to-Home-Screen: capture the install prompt; show a small banner on second visit.
+  // Mobile-only (wikihub-2q0d): desktop Chrome/Edge also fire beforeinstallprompt, but the
+  // banner is only wanted on phones/tablets, so gate on touch-first UA/pointer.
+  var deferredPrompt = null;
+  function isMobileDevice() {
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) return true;
+    return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches &&
+              window.matchMedia('(max-width: 1024px)').matches);
+  }
+  window.addEventListener('beforeinstallprompt', function(e) {
+    e.preventDefault();
+    deferredPrompt = e;
+    try {
+      var visits = parseInt(localStorage.getItem('wh_visit_count') || '0', 10) + 1;
+      localStorage.setItem('wh_visit_count', String(visits));
+      var dismissed = localStorage.getItem('wh_a2hs_dismissed');
+      var alreadyInstalled = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
+      if (isMobileDevice() && visits >= 2 && !dismissed && !alreadyInstalled) showA2HSBanner();
+    } catch(e) {}
+  });
+
+  function showA2HSBanner() {
+    if (document.getElementById('wh-a2hs')) return;
+    var b = document.createElement('div');
+    b.id = 'wh-a2hs';
+    b.setAttribute('style',
+      'position:fixed;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));' +
+      'z-index:300;background:var(--bg-elevated,#1a1814);color:var(--text-primary,#f3eee4);' +
+      'border:1px solid var(--border-default,#2a2620);border-radius:12px;padding:12px 14px;' +
+      'box-shadow:0 8px 32px rgba(0,0,0,0.35);display:flex;gap:12px;align-items:center;' +
+      'font-size:0.875rem;line-height:1.4;max-width:480px;margin:0 auto;');
+    b.innerHTML =
+      '<div style="flex:1">Install <b>wikihub</b> to your home screen for a faster, full-screen reading experience.</div>' +
+      '<button id="wh-a2hs-yes" style="background:var(--accent,#d4a04a);color:#18130a;border:none;border-radius:8px;padding:8px 12px;font-weight:600;cursor:pointer;font-family:inherit">Install</button>' +
+      '<button id="wh-a2hs-no" style="background:transparent;color:var(--text-muted,#b8ad9e);border:none;cursor:pointer;font-family:inherit;padding:6px 4px" aria-label="Dismiss">✕</button>';
+    document.body.appendChild(b);
+    document.getElementById('wh-a2hs-yes').addEventListener('click', function() {
+      if (!deferredPrompt) { b.remove(); return; }
+      deferredPrompt.prompt();
+      deferredPrompt.userChoice.then(function(choice) {
+        if (choice.outcome === 'accepted') {
+          try { localStorage.setItem('wh_a2hs_dismissed', '1'); } catch(e) {}
+        }
+        deferredPrompt = null;
+        b.remove();
+      });
+    });
+    document.getElementById('wh-a2hs-no').addEventListener('click', function() {
+      try { localStorage.setItem('wh_a2hs_dismissed', '1'); } catch(e) {}
+      b.remove();
+    });
+  }
+
+  // Count this visit even if beforeinstallprompt never fires (iOS doesn't fire it)
+  try {
+    var v = parseInt(localStorage.getItem('wh_visit_count') || '0', 10) + 1;
+    localStorage.setItem('wh_visit_count', String(v));
+  } catch(e) {}
+})();
 </script>
 {% block scripts %}{% endblock %}
+{% include '_wit_feedback.html' %}
 </body>
 </html>

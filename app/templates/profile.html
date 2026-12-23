@@ -135,13 +135,6 @@
 .profile-wiki .article strong { color: var(--text-primary); }
 .profile-wiki .article .katex-display { margin: 24px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
 .profile-wiki .article .math.amsmath { margin: 24px 0; overflow-x: auto; overflow-y: hidden; text-align: center; }
-.private-band-warning {
-  margin-bottom: 20px; padding: 12px 14px;
-  border: 1px solid rgba(212, 160, 74, 0.2);
-  background: rgba(212, 160, 74, 0.08);
-  border-radius: var(--radius-md); color: var(--text-secondary);
-  font-size: 0.8125rem; line-height: 1.5;
-}
 .hamburger {
   display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; background: none; border: none;
@@ -184,29 +177,20 @@
   border: 1px dashed var(--border-emphasis); border-radius: var(--radius-md);
   padding: 16px 18px; color: var(--text-secondary); background: rgba(255,255,255,0.01);
 }
+{% include "_sidebar_tree_styles.css.html" %}
 {% endblock %}
 
 {% block body %}
-{% macro render_sidebar(items, level=0) %}
+{% from "_sidebar_tree.html" import render_sidebar, sidebar_home_row, sidebar_sort_buttons, sidebar_edit_link %}
+{% set sidebar_custom = (sidebar_items or []) | selectattr("order", "defined") | list | length > 0 %}
+{#- PAGES list: page/folder rows only, groups flattened (wikihub-hnfm). -#}
+{% macro page_cards(items) %}
   {% for item in items %}
-    {% if item.kind == 'folder' %}
-    <div class="sidebar-folder {{ 'open' if item.active else '' }}" data-folder-path="{{ item.path }}" data-name="{{ item.name }}" data-kind="folder" data-updated="{{ item.updated_at or '' }}">
-      <div class="sidebar-folder-row">
-        <button type="button" class="sidebar-folder-toggle">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
-        </button>
-        <a href="{{ item.url }}" class="sidebar-item {{ 'active' if item.active else '' }}" style="padding-left: {{ 12 + (level * 16) }}px;">
-          <span>{{ item.name }}</span>
-        </a>
-      </div>
-      <div class="sidebar-children">
-        {{ render_sidebar(item.children, level + 1) }}
-      </div>
-    </div>
-    {% else %}
-    <a href="{{ item.url }}" class="sidebar-item {{ 'active' if item.active else '' }}" data-name="{{ item.name }}" data-kind="page" data-updated="{{ item.updated_at or '' }}" data-path="{{ item.path }}" style="padding-left: {{ 28 + (level * 16) }}px;">
-      <span>{{ item.name }}</span>
-    </a>
+    {% if item.kind == 'group' %}{{ page_cards(item.children) }}
+    {% elif item.kind in ('page', 'folder') %}
+      <a href="{{ item.url }}" class="wiki-card" style="padding:12px 16px;">
+        <div class="wiki-card-title" style="margin-bottom:0;">{{ item.name }}</div>
+      </a>
     {% endif %}
   {% endfor %}
 {% endmacro %}
@@ -216,18 +200,14 @@
     {% if personal_wiki and sidebar_items %}
     <div class="sidebar-section">
       <a href="/@{{ owner.username }}" class="sidebar-heading" style="text-decoration:none;display:block;">{{ owner.display_name or owner.username }}</a>
-      <div class="sidebar-sort" style="padding:0 12px 4px;">
-        <button class="sidebar-sort-btn active" data-sort="alpha" title="A → Z">A↓</button>
-        <button class="sidebar-sort-btn" data-sort="alpha-desc" title="Z → A">Z↓</button>
-        <button class="sidebar-sort-btn" data-sort="recent" title="Recently updated">
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-        </button>
-      </div>
+      {{ sidebar_sort_buttons(sidebar_custom) }}
+      {{ sidebar_home_row(owner, personal_wiki, True) }}
       <div id="sidebar-tree">
       {{ render_sidebar(sidebar_items) }}
       </div>
       {% if is_owner %}
       <a href="/@{{ owner.username }}/{{ personal_wiki.slug }}/new" class="sidebar-item" style="color:var(--accent);margin-top:8px;">New page</a>
+      {{ sidebar_edit_link(owner, personal_wiki) }}
       {% endif %}
     </div>
     {% endif %}
@@ -268,7 +248,11 @@
         <div class="profile-summary">{{ personal_excerpt }}</div>
         {% endif %}
         <div class="profile-stats">
+          {% if visible_wiki_count == 0 %}
+          <span>No public wikis</span>
+          {% else %}
           <span><strong>{{ visible_wiki_count }}</strong> {{ 'wiki' if visible_wiki_count == 1 else 'wikis' }}</span>
+          {% endif %}
           {% if total_stars > 0 %}<span><strong>{{ total_stars }}</strong> {{ 'star' if total_stars == 1 else 'stars' }}</span>{% endif %}
         </div>
       </div>
@@ -281,11 +265,6 @@
         <a href="/@{{ owner.username }}/{{ personal_wiki.slug }}/index/edit" class="action-btn secondary" style="font-size:0.75rem;padding:4px 12px;min-height:28px;">Edit profile</a>
       </div>
       {% endif %}
-      {% if private_band_warning %}
-      <div class="private-band-warning">
-        This page has sections visible only to editors; not a security boundary. Don’t use private bands for real secrets.
-      </div>
-      {% endif %}
       <article class="article">
         {{ personal_rendered_html | safe }}
       </article>
@@ -294,6 +273,14 @@
     <div class="profile-wiki">
       <div class="profile-empty">
         Your profile page is empty. Add an <code>index.md</code> to your <a href="/@{{ owner.username }}/{{ personal_wiki.slug }}" style="color:var(--accent);">personal wiki</a> to publish it here.
+      </div>
+    </div>
+    {% elif not sidebar_items and not wikis %}
+    {# Non-owner viewing an account with nothing visible. Unconditional copy —
+       identical whether or not unlisted content exists (no information leak). #}
+    <div class="profile-wiki">
+      <div class="profile-empty">
+        No public pages here — this account may have unlisted content reachable by direct link.
       </div>
     </div>
     {% endif %}
@@ -309,11 +296,7 @@
         {% endif %}
       </div>
       {% if sidebar_items %}
-      {% for item in sidebar_items %}
-      <a href="{{ item.url }}" class="wiki-card" style="padding:12px 16px;">
-        <div class="wiki-card-title" style="margin-bottom:0;">{{ item.name }}</div>
-      </a>
-      {% endfor %}
+      {{ page_cards(sidebar_items) }}
       {% else %}
       <div class="profile-empty">(none yet)</div>
       {% endif %}
@@ -342,7 +325,7 @@
           <span>{{ wiki.fork_count }} forks</span>
         </div>
         {% if is_owner %}
-        <button class="wiki-card-delete" title="Delete wiki" onclick="event.preventDefault(); event.stopPropagation(); deleteWiki('{{ wiki.slug }}', '{{ wiki.title or wiki.slug }}')">
+        <button class="wiki-card-delete" title="Delete wiki" data-slug="{{ wiki.slug }}" data-title="{{ wiki.title or wiki.slug }}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
         </button>
         {% endif %}
@@ -357,6 +340,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/sidebar-sort.js') }}"></script>
 <script>
 function toggleSidebar() {
   document.querySelector('.profile-sidebar').classList.toggle('open');
@@ -402,66 +386,17 @@ document.addEventListener('click', function(e) {
   if (changed) localStorage.setItem(folderStorageKey, JSON.stringify(state));
 })();
 
-// --- Sidebar sort ---
-const sortStorageKey = 'wikihub-sidebar-sort';
-
-function sortSidebarChildren(container, mode) {
-  var items = [];
-  Array.from(container.children).forEach(function(el) {
-    if (el.classList.contains('sidebar-folder') || (el.tagName === 'A' && el.classList.contains('sidebar-item'))) {
-      items.push(el);
-    }
-  });
-  if (items.length < 2) return;
-
-  items.sort(function(a, b) {
-    var aKind = a.dataset.kind || (a.classList.contains('sidebar-folder') ? 'folder' : 'page');
-    var bKind = b.dataset.kind || (b.classList.contains('sidebar-folder') ? 'folder' : 'page');
-    var aName = (a.dataset.name || '').toLowerCase();
-    var bName = (b.dataset.name || '').toLowerCase();
-    var aUpdated = a.dataset.updated || '';
-    var bUpdated = b.dataset.updated || '';
-    var aPath = a.dataset.path || a.dataset.folderPath || '';
-    var bPath = b.dataset.path || b.dataset.folderPath || '';
-    if (aKind !== bKind) return aKind === 'folder' ? -1 : 1;
-    if (mode === 'alpha') {
-      return aName < bName ? -1 : aName > bName ? 1 : (aPath < bPath ? -1 : aPath > bPath ? 1 : 0);
-    } else if (mode === 'alpha-desc') {
-      return aName > bName ? -1 : aName < bName ? 1 : (aPath > bPath ? -1 : aPath < bPath ? 1 : 0);
-    } else if (mode === 'recent') {
-      if (!aUpdated && !bUpdated) return aName < bName ? -1 : aName > bName ? 1 : 0;
-      if (!aUpdated) return 1;
-      if (!bUpdated) return -1;
-      return aUpdated > bUpdated ? -1 : aUpdated < bUpdated ? 1 : 0;
-    }
-    return 0;
-  });
-  items.forEach(function(el) { container.appendChild(el); });
-  container.querySelectorAll(':scope > .sidebar-folder > .sidebar-children').forEach(function(sub) {
-    sortSidebarChildren(sub, mode);
-  });
-}
-
-function applySidebarSort(mode) {
-  localStorage.setItem(sortStorageKey, mode);
-  document.querySelectorAll('.sidebar-sort-btn').forEach(function(btn) {
-    btn.classList.toggle('active', btn.dataset.sort === mode);
-  });
-  var tree = document.getElementById('sidebar-tree');
-  if (tree) sortSidebarChildren(tree, mode);
-}
-
-document.querySelectorAll('.sidebar-sort-btn').forEach(function(btn) {
-  btn.addEventListener('click', function() { applySidebarSort(btn.dataset.sort); });
-});
-
-(function() {
-  var saved = localStorage.getItem(sortStorageKey) || 'alpha';
-  if (saved !== 'alpha') applySidebarSort(saved);
-  document.querySelectorAll('.sidebar-sort-btn').forEach(function(btn) {
-    btn.classList.toggle('active', btn.dataset.sort === saved);
-  });
-})();
+// --- Sidebar sort (shared: app/static/js/sidebar-sort.js) ---
+{% if personal_wiki %}
+window.WikihubSidebar.init({
+  scope: {{ (owner.username ~ '/' ~ personal_wiki.slug) | tojson }},
+  // Rendered by sidebar_sort_buttons(); block-scoped Jinja vars don't reach here.
+  custom: !!(document.querySelector('.profile-sidebar .sidebar-sort') && document.querySelector('.profile-sidebar .sidebar-sort').dataset.custom === '1'),
+  container: document.querySelector('.profile-sidebar .sidebar-sort'),
+  buttons: Array.from(document.querySelectorAll('.profile-sidebar .sidebar-sort .sidebar-sort-btn')),
+  tree: function() { return document.getElementById('sidebar-tree'); },
+}).restore();
+{% endif %}
 
 // --- Inline wiki expansion (Wikis section) ---
 const wikiExpandedKey = 'wikihub-wiki-expanded';
@@ -487,6 +422,13 @@ function chevronSvg() {
 // Namespace folder paths by wiki slug so localStorage state doesn't collide across trees
 function renderWikiNode(node, level, slug) {
   const nsPath = slug + '|' + (node.path || '');
+  if (node.kind === 'group' || node.kind === 'divider' || node.kind === 'external') {
+    // Custom-ordered wikis (.wikihub/sidebar.md, wikihub-hnfm): reuse the
+    // shared row markup for headings, dividers and external links.
+    const wrap = document.createElement('div');
+    wrap.innerHTML = window.WikihubSidebar.renderItem(node, level, null);
+    return wrap.firstElementChild || document.createTextNode('');
+  }
   if (node.kind === 'folder') {
     const div = document.createElement('div');
     div.className = 'sidebar-folder';
@@ -584,10 +526,18 @@ document.addEventListener('click', function(e) {
 })();
 
 {% if current_user.is_authenticated and current_user.id == owner.id %}
+// wikihub-l1w4: wiki slug/title travel in data-* attributes, not inline JS.
+document.addEventListener('click', function(event) {
+  var btn = event.target.closest && event.target.closest('.wiki-card-delete');
+  if (!btn) return;
+  event.preventDefault();
+  event.stopPropagation();
+  deleteWiki(btn.dataset.slug, btn.dataset.title);
+});
 async function deleteWiki(slug, title) {
   if (!confirm('Delete "' + title + '"? All pages and history will be lost. This cannot be undone.')) return;
   if (!confirm('Are you sure? Click OK to permanently delete this wiki.')) return;
-  const resp = await fetch('/api/v1/wikis/{{ owner.username }}/' + slug, {method: 'DELETE'});
+  const resp = await fetch('/api/v1/wikis/{{ owner.username }}/' + encodeURIComponent(slug), {method: 'DELETE'});
   if (resp.ok) location.reload();
   else { const d = await resp.json(); alert(d.message || 'Delete failed'); }
 }

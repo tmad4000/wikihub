@@ -22,6 +22,7 @@ WRITE = {"api.update_wiki": "PATCH", "api.delete_wiki": "DELETE", "api.star_wiki
 
 
 def install_staging(app):
+    app.config["WIKIHUB_STAGE"] = True
     if os.environ.get("WIKIHUB_STORE") != "postgres" or app.config["BASE_URL"] != BASE:
         raise RuntimeError("invalid WikiHub staging backend or origin")
     app.config.update(SESSION_COOKIE_NAME="__Host-wikihub", SESSION_COOKIE_DOMAIN=None)

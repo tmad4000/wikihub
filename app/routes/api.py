@@ -17,6 +17,7 @@ from app.models import User, ApiKey, MagicLoginToken, UsernameRedirect, utcnow, 
 from app.auth_utils import (
     generate_api_key, generate_magic_login_token, hash_password, check_password,
     api_auth_required, api_auth_optional, get_current_user_from_request, rate_limit_writes,
+    client_ip, security_event, set_user_email,
 )
 from app.credentials_hint import build_client_config, resolve_server_url
 from app.git_backend import _repo_path
@@ -60,6 +61,14 @@ def create_account():
     if email and User.query.filter_by(email=email).first():
         return {"error": "conflict", "message": "Email already registered"}, 409
 
+    # Shared (Postgres) per-IP signup limit; counted only for requests that
+    # would otherwise create an account. wikihub-1ug3
+    from app.rate_limit import signup_limited_response
+    limited = signup_limited_response(
+        "signup_api", "SIGNUP_API_MAX_PER_IP_PER_HOUR", "SIGNUP_API_MAX_PER_IP_PER_DAY")
+    if limited:
+        return limited
+
     user = User(
         username=username,
         email=email,
@@ -79,6 +88,8 @@ def create_account():
     )
     db.session.add(api_key)
     db.session.commit()
+    security_event("auth.signup", "success", user_id=user.id, method="api", email=email)
+    security_event("api_key.create", "success", user_id=user.id, key_id=api_key.id, label="Initial key")
 
     # apply any pending invites addressed to this email (no-op unless verified)
     applied = materialize_pending_invites_for(user)
@@ -114,6 +125,10 @@ def get_token():
 
     user = User.query.filter_by(username=username).first()
     if not user or not user.password_hash or not check_password(password, user.password_hash):
+        security_event(
+            "auth.signin", "failure", user_id=user.id if user else None, method="api_token",
+            reason="bad_password" if user else "unknown_user",
+        )
         return {"error": "unauthorized", "message": "Invalid username or password"}, 401
 
     # Generate a new API key for this login
@@ -126,6 +141,8 @@ def get_token():
     )
     db.session.add(api_key)
     db.session.commit()
+    security_event("auth.signin", "success", user_id=user.id, method="api_token")
+    security_event("api_key.create", "success", user_id=user.id, key_id=api_key.id, label="Generated via /auth/token")
 
     server_url = resolve_server_url(current_app, request)
     return jsonify({
@@ -255,6 +272,10 @@ def create_magic_link():
             user = candidate
         else:
             user = None
+            security_event(
+                "auth.signin", "failure", user_id=candidate.id if candidate else None,
+                method="magic_link_mint", reason="bad_password" if candidate else "unknown_user",
+            )
     else:
         user = get_current_user_from_request()
 
@@ -297,7 +318,7 @@ def create_access_request():
     requester_email = (data.get("email") or "").strip().lower()
     note = (data.get("note") or "").strip()
     user = getattr(request, "current_user", None)
-    ip = request.remote_addr or "unknown"
+    ip = client_ip()
 
     neutral = {
         "ok": True,
@@ -373,6 +394,7 @@ def update_account():
     user = request.current_user
     data = request.get_json(silent=True) or {}
     old_username = user.username
+    email_changed_to = None
 
     if "username" in data:
         new_username = data["username"].strip().lower()
@@ -402,7 +424,8 @@ def update_account():
         if new_email and new_email != user.email:
             if User.query.filter_by(email=new_email).first():
                 return {"error": "conflict", "message": "Email taken"}, 409
-            user.email = new_email
+            if set_user_email(user, new_email):
+                email_changed_to = new_email
 
     if user.username != old_username:
         repo_directory(old_username)
@@ -417,6 +440,13 @@ def update_account():
             personal.slug = user.username
 
     db.session.commit()
+    if email_changed_to:
+        security_event("account.email_change", "success", user_id=user.id, via="api", email=email_changed_to)
+        from app.routes.auth import send_verification_if_needed
+
+        send_verification_if_needed(user)
+    if user.username != old_username:
+        security_event("account.username_change", "success", user_id=user.id, via="api")
     return jsonify({
         "user_id": user.id,
         "username": user.username,
@@ -436,8 +466,13 @@ def claim_email():
     existing = User.query.filter_by(email=email).first()
     if existing and existing.id != user.id:
         return {"error": "conflict", "message": "Email already claimed"}, 409
-    user.email = email
+    changed = set_user_email(user, email)
     db.session.commit()
+    if changed:
+        security_event("account.email_change", "success", user_id=user.id, via="api_claim", email=email)
+        from app.routes.auth import send_verification_if_needed
+
+        send_verification_if_needed(user)
     return jsonify({"email": user.email})
 
 
@@ -457,6 +492,7 @@ def create_key():
     )
     db.session.add(api_key)
     db.session.commit()
+    security_event("api_key.create", "success", user_id=user.id, key_id=api_key.id, label=label)
 
     return jsonify({
         "id": api_key.id,
@@ -472,10 +508,12 @@ def delete_key(key_id):
     user = request.current_user
     api_key = ApiKey.query.filter_by(id=key_id, user_id=user.id).first()
     if not api_key:
+        security_event("api_key.revoke", "failure", user_id=user.id, key_id=key_id, reason="not_found")
         return {"error": "not_found", "message": "API key not found"}, 404
 
     db.session.delete(api_key)
     db.session.commit()
+    security_event("api_key.revoke", "success", user_id=user.id, key_id=key_id)
     return "", 204
 
 
@@ -495,21 +533,51 @@ def list_keys():
 
 
 @api_bp.route("/users/search", methods=["GET"])
+@api_auth_required
 def search_users():
-    """search users by username, email prefix, or display name.
-    GET /api/v1/users/search?q=<query>
-    -> {users: [{username, display_name}]}"""
-    q = request.args.get("q", "").strip().lower()
+    """autocomplete users for sharing (wikihub-x77k).
+    GET /api/v1/users/search?q=<query>   (auth required)
+    -> {users: [{username, display_name, match}]}
+
+    Matches username prefix or display-name substring. A full email address
+    matches only exactly (never by prefix) so the endpoint is not an email
+    enumeration oracle. Suspended accounts are never returned."""
+    from app.rate_limit import hit, limit_value
+    user = request.current_user
+    allowed, retry_after = hit(
+        f"user_search:u:{user.id}", limit_value("USER_SEARCH_MAX_PER_MINUTE"), 60)
+    if not allowed:
+        security_event("rate_limit", "denied", scope="user_search")
+        return {"error": "rate_limited", "message": f"Too many searches. Retry in {retry_after}s.",
+                "retry_after": retry_after}, 429, {"Retry-After": str(retry_after)}
+
+    q = request.args.get("q", "").strip().lower().lstrip("@")
     if len(q) < 2:
         return jsonify({"users": []})
-    users = User.query.filter(
-        db.or_(
-            User.username.ilike(f"{q}%"),
-            User.email.ilike(f"{q}%"),
-            User.display_name.ilike(f"%{q}%"),
-        )
-    ).limit(10).all()
+
+    results = []
+    seen = set()
+    if "@" in q:
+        exact = User.query.filter(
+            db.func.lower(User.email) == q, User.suspended_at.is_(None)
+        ).first()
+        if exact:
+            results.append((exact, "email"))
+            seen.add(exact.id)
+    else:
+        esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        users = User.query.filter(
+            User.suspended_at.is_(None),
+            db.or_(
+                User.username.ilike(f"{esc}%", escape="\\"),
+                User.display_name.ilike(f"%{esc}%", escape="\\"),
+            ),
+        ).order_by(User.username.asc()).limit(10).all()
+        for u in users:
+            if u.id not in seen:
+                results.append((u, "username" if u.username.startswith(q) else "display_name"))
+                seen.add(u.id)
     return jsonify({"users": [
-        {"username": u.username, "display_name": u.display_name}
-        for u in users
+        {"username": u.username, "display_name": u.display_name, "match": how}
+        for u, how in results
     ]})

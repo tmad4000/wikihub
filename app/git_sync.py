@@ -11,16 +11,18 @@ to a single commit containing only public files with private bands stripped.
 ported from listhub's git_sync.py with multi-wiki path generalization.
 """
 
+import contextlib
+import fcntl
 import os
 import json
+import logging
 import subprocess
 import tempfile
 from datetime import datetime, timezone
 
-from app.postgres_git import repo_directory
 from flask import current_app
 
-from app.content_utils import parse_markdown_document, strip_private_bands
+from app.content_utils import content_for_viewer, parse_markdown_document, strip_private_bands
 
 
 _AUTHOR_ENV = {
@@ -32,10 +34,9 @@ _AUTHOR_ENV = {
 
 
 def _repo_path(username, slug, public=False):
-    safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
-    safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
-    suffix = "-public" if public else ""
-    return os.path.join(repo_directory(safe_user, safe_slug+suffix), safe_user, f"{safe_slug}{suffix}.git")
+    # Resolve one canonical path so restored repos get the same validation as new ones.
+    from app.git_backend import _repo_path as repo_path
+    return repo_path(username, slug, public=public)
 
 
 def _git(repo_path, *args, env=None, input=None):
@@ -84,12 +85,69 @@ def _head_tree(repo_path):
         return None
 
 
+_REF_UPDATE_ATTEMPTS = 5
+
+
+class RepoPathExists(FileExistsError):
+    pass
+
+
+class RefUpdateConflict(RuntimeError):
+    """refs/heads/main moved under us on every retry (wikihub-xkmk)."""
+
+
+@contextlib.contextmanager
+def _repo_write_lock(repo_path):
+    """Serialize WikiHub's own writers to one bare repo across threads and
+    gunicorn workers (wikihub-xkmk). A git push does not take this lock; the
+    compare-and-swap in `_cas_update_main` covers that case."""
+    lock_path = os.path.join(repo_path, "wikihub-write.lock")
+    with open(lock_path, "a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _cas_update_main(repo_path, new_commit, expected_old):
+    """Move refs/heads/main to `new_commit` only if it still points at
+    `expected_old` (None = ref must not exist yet). Returns False when another
+    writer got there first, so the caller can rebuild on the new head instead
+    of silently discarding that writer's commit."""
+    try:
+        _git(repo_path, "update-ref", "refs/heads/main", new_commit, expected_old or "")
+        return True
+    except subprocess.CalledProcessError:
+        current = _head_commit(repo_path)
+        if current == new_commit:
+            return True
+        if current != expected_old:
+            return False
+        raise
+
+
 def apply_repo_changes(username, slug, changes, message, author_name="wikihub", author_email="sync@wikihub"):
-    """apply one or more file writes/deletes to the authoritative repo in a single commit."""
+    """apply one or more file writes/deletes to the authoritative repo in a single commit.
+
+    Concurrency (wikihub-xkmk): writers hold a per-repo lock and move the ref
+    with a compare-and-swap; if a push moved main meanwhile, the change set is
+    re-applied on the new head rather than overwriting it.
+    """
     repo = _repo_path(username, slug)
     if not os.path.isdir(repo):
         return False
 
+    with _repo_write_lock(repo):
+        for _attempt in range(_REF_UPDATE_ATTEMPTS):
+            result = _apply_repo_changes_once(repo, changes, message, author_name, author_email)
+            if result is not None:
+                return result
+    raise RefUpdateConflict(f"refs/heads/main kept moving in {username}/{slug}; gave up after {_REF_UPDATE_ATTEMPTS} attempts")
+
+
+def _apply_repo_changes_once(repo, changes, message, author_name, author_email):
+    """One read-tree → commit → CAS attempt. None means the ref moved; retry."""
     head = _head_commit(repo)
     idx = tempfile.mktemp(prefix="wikihub-sync-", suffix=".idx")
     env = {"GIT_INDEX_FILE": idx}
@@ -102,11 +160,21 @@ def apply_repo_changes(username, slug, changes, message, author_name="wikihub", 
 
     try:
         if head:
-            _git(repo, "read-tree", "HEAD", env=env)
+            _git(repo, "read-tree", head, env=env)
 
         for change in changes:
             action = change["action"]
             path = change["path"]
+            if action == "create" and head:
+                entry = _git(repo, "ls-tree", head, "--", path)
+                if entry:
+                    raise RepoPathExists(path)
+                parent = os.path.dirname(path)
+                while parent:
+                    entry = _git(repo, "ls-tree", head, "--", parent)
+                    if entry and not entry.startswith("040000 tree "):
+                        raise RepoPathExists(parent)
+                    parent = os.path.dirname(parent)
             if action == "delete":
                 _git(
                     repo,
@@ -130,7 +198,7 @@ def apply_repo_changes(username, slug, changes, message, author_name="wikihub", 
             _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob, path, env=env)
 
         new_tree = _git(repo, "write-tree", env=env)
-        old_tree = _head_tree(repo) if head else None
+        old_tree = _git(repo, "rev-parse", head + "^{tree}") if head else None
         if new_tree == old_tree:
             return False
 
@@ -139,19 +207,20 @@ def apply_repo_changes(username, slug, changes, message, author_name="wikihub", 
             commit_args[2:2] = ["-p", head]
 
         new_commit = _git(repo, *commit_args, env={**env, **author_env})
-        _git(repo, "update-ref", "refs/heads/main", new_commit)
+        if not _cas_update_main(repo, new_commit, head):
+            return None
         return True
     finally:
         if os.path.exists(idx):
             os.unlink(idx)
 
 
-def sync_page_to_repo(username, slug, file_path, content, message=None, author_name="wikihub", author_email="sync@wikihub"):
+def sync_page_to_repo(username, slug, file_path, content, message=None, author_name="wikihub", author_email="sync@wikihub", *, create_only=False):
     """write a single file to the authoritative repo."""
     return apply_repo_changes(
         username,
         slug,
-        [{"action": "write", "path": file_path, "content": content}],
+        [{"action": "create" if create_only else "write", "path": file_path, "content": content}],
         message or f"Update {file_path}",
         author_name=author_name,
         author_email=author_email,
@@ -178,42 +247,53 @@ def remove_page_from_repo(username, slug, file_path):
 
 def regenerate_public_mirror(username, slug, acl_rules=None):
     """regenerate the public mirror from the authoritative repo.
-    strips private files (per ACL), private bands, and .wikihub/acl itself.
-    force-updates to a single commit."""
-    from app.acl import resolve_visibility
-
+    strips private files (per ACL), private bands, and .wikihub/* plumbing.
+    force-updates to a single commit (under the mirror's write lock, with a
+    compare-and-swap so a concurrent incremental update is not lost)."""
     auth_repo = _repo_path(username, slug)
     pub_repo = _repo_path(username, slug, public=True)
 
-    if not os.path.isdir(auth_repo):
+    if not os.path.isdir(auth_repo) or not os.path.isdir(pub_repo):
         return
 
+    with _repo_write_lock(pub_repo):
+        for _attempt in range(_REF_UPDATE_ATTEMPTS):
+            if _regenerate_public_mirror_once(auth_repo, pub_repo, acl_rules):
+                return
+    raise RefUpdateConflict(f"public mirror ref kept moving in {username}/{slug}")
+
+
+def _regenerate_public_mirror_once(auth_repo, pub_repo, acl_rules):
+    """Build one snapshot; False means the mirror ref moved and we must retry."""
+    from app.acl import resolve_visibility
+
+    mirror_head = _head_commit(pub_repo)
     head = _head_commit(auth_repo)
     if not head:
-        return
+        return True
 
-    # list all files in HEAD
+    # list all regular files in HEAD (symlinks are never mirrored)
     try:
-        ls_output = _git(auth_repo, "ls-tree", "-r", "--name-only", "HEAD")
+        mirror_paths = [path for mode, path in list_tree_entries(auth_repo, head) if mode != GIT_SYMLINK_MODE]
     except subprocess.CalledProcessError:
-        return
+        return True
 
     idx = tempfile.mktemp(prefix="wikihub-mirror-", suffix=".idx")
     env = {"GIT_INDEX_FILE": idx}
 
     try:
-        for filepath in ls_output.split("\n"):
+        for filepath in mirror_paths:
             filepath = filepath.strip()
             if not filepath:
                 continue
 
-            # skip .wikihub/acl itself
-            if filepath == ".wikihub/acl":
+            # skip WikiHub plumbing files regardless of ACL defaults
+            if filepath.startswith(".wikihub/"):
                 continue
 
-            # read file content from authoritative repo
+            # read file content from the same authoritative snapshot
             try:
-                content_bytes = _git_bytes(auth_repo, "cat-file", "blob", f"HEAD:{filepath}")
+                content_bytes = _git_bytes(auth_repo, "cat-file", "blob", f"{head}:{filepath}")
             except subprocess.CalledProcessError as e:
                 print(f"WARNING: mirror skipped {filepath}: git cat-file failed: {e}")
                 continue
@@ -236,7 +316,10 @@ def regenerate_public_mirror(username, slug, acl_rules=None):
                 try:
                     content = strip_private_bands(content)
                 except Exception as e:
-                    print(f"WARNING: mirror skipped private-band stripping for {filepath}: {e}")
+                    # Fail CLOSED: never publish unstripped content. The file
+                    # is simply absent from the mirror until stripping works.
+                    print(f"WARNING: mirror skipped {filepath}: private-band stripping failed: {e}")
+                    continue
                 blob_input = content.encode("utf-8")
             else:
                 blob_input = content_bytes
@@ -258,7 +341,7 @@ def regenerate_public_mirror(username, slug, acl_rules=None):
             "-m", f"Public snapshot @ {head[:12]}",
             env={**env, **_AUTHOR_ENV},
         )
-        _git(pub_repo, "update-ref", "refs/heads/main", new_commit)
+        return _cas_update_main(pub_repo, new_commit, mirror_head)
     finally:
         if os.path.exists(idx):
             os.unlink(idx)
@@ -277,13 +360,18 @@ def update_mirror_page(username, slug, filepath, acl_rules=None, deleted=False):
 
 
 def _update_mirror_page_impl(username, slug, filepath, acl_rules=None, deleted=False):
-    from app.acl import resolve_visibility
-
     auth_repo = _repo_path(username, slug)
     pub_repo = _repo_path(username, slug, public=True)
 
     if not os.path.isdir(auth_repo) or not os.path.isdir(pub_repo):
         return
+
+    with _repo_write_lock(pub_repo):
+        _update_mirror_page_locked(auth_repo, pub_repo, filepath, acl_rules, deleted)
+
+
+def _update_mirror_page_locked(auth_repo, pub_repo, filepath, acl_rules=None, deleted=False):
+    from app.acl import resolve_visibility
 
     head = _head_commit(auth_repo)
     if not head:
@@ -294,11 +382,21 @@ def _update_mirror_page_impl(username, slug, filepath, acl_rules=None, deleted=F
 
     try:
         # load current mirror state
+        mirror_head = _head_commit(pub_repo)
         mirror_tree = _head_tree(pub_repo)
         if mirror_tree:
             _git(pub_repo, "read-tree", mirror_tree, env=env)
 
-        if deleted or filepath == ".wikihub/acl":
+        if not deleted and not filepath.startswith(".wikihub/"):
+            # symlinks are never mirrored (their target text would be published)
+            try:
+                entry = _git(auth_repo, "ls-tree", "HEAD", "--", filepath).strip()
+            except subprocess.CalledProcessError:
+                entry = ""
+            if entry.startswith(GIT_SYMLINK_MODE + " "):
+                deleted = True
+
+        if deleted or filepath.startswith(".wikihub/"):
             # remove from mirror (ignore if file wasn't in mirror)
             try:
                 _git(
@@ -333,10 +431,10 @@ def _update_mirror_page_impl(username, slug, filepath, acl_rules=None, deleted=F
                     pass
             else:
                 if is_markdown:
-                    try:
-                        content = strip_private_bands(content)
-                    except Exception:
-                        pass
+                    # No try/except: a stripping failure must not publish the
+                    # raw file. The exception propagates to update_mirror_page,
+                    # whose full rebuild skips the file (fail closed).
+                    content = strip_private_bands(content)
                     blob_input = content.encode("utf-8")
                 else:
                     blob_input = content_bytes
@@ -354,7 +452,10 @@ def _update_mirror_page_impl(username, slug, filepath, acl_rules=None, deleted=F
             "-m", f"Update {filepath} @ {head[:12]}",
             env={**env, **_AUTHOR_ENV},
         )
-        _git(pub_repo, "update-ref", "refs/heads/main", new_commit)
+        if not _cas_update_main(pub_repo, new_commit, mirror_head):
+            # Another mirror writer moved the ref; update_mirror_page falls
+            # back to a full rebuild, which reflects both changes.
+            raise RefUpdateConflict(f"public mirror moved while updating {filepath}")
     finally:
         if os.path.exists(idx):
             os.unlink(idx)
@@ -372,6 +473,30 @@ def read_file_from_repo(username, slug, file_path, public=False):
         return None
 
 
+def last_commit_for_path(username, slug, file_path):
+    """(author_name, author_email, subject) of the newest commit touching
+    file_path in the authoritative repo, or None."""
+    repo = _repo_path(username, slug, public=False)
+    if not os.path.isdir(repo):
+        return None
+    try:
+        out = _git(repo, "log", "-1", "--format=%an%x1f%ae%x1f%s", "HEAD", "--", file_path)
+    except subprocess.CalledProcessError:
+        return None
+    parts = out.strip().split("\x1f")
+    return tuple(parts) if len(parts) == 3 else None
+
+
+def read_file_for_viewer(username, slug, file_path, *, viewer_is_owner, public=False):
+    """read_file_from_repo + content_for_viewer: the only safe way to hand
+    repo markdown to a (possibly) non-owner. Band-stripped unless the viewer
+    owns the wiki; raises (never falls back to raw) if stripping fails."""
+    return content_for_viewer(
+        read_file_from_repo(username, slug, file_path, public=public),
+        viewer_is_owner=viewer_is_owner,
+    )
+
+
 def read_file_bytes_from_repo(username, slug, file_path, public=False):
     """read a file as raw bytes from HEAD of a bare repo (for binary files)."""
     repo = _repo_path(username, slug, public=public)
@@ -383,15 +508,60 @@ def read_file_bytes_from_repo(username, slug, file_path, public=False):
         return None
 
 
+GIT_SYMLINK_MODE = "120000"
+
+
+def list_tree_entries(repo_path, rev="HEAD"):
+    """Return [(mode, path)] for every blob-like entry in `rev` (recursive).
+    Raises CalledProcessError if the rev is not readable."""
+    output = _git_bytes(repo_path, "ls-tree", "-r", "-z", rev)
+    entries = []
+    for record in output.split(b"\0"):
+        if not record:
+            continue
+        meta, _, path = record.partition(b"\t")
+        mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+        entries.append((mode, path.decode("utf-8", errors="surrogateescape")))
+    return entries
+
+
+def symlink_paths_in_tree(repo_path, rev):
+    """Paths in `rev` stored as symbolic links (git mode 120000). WikiHub
+    content is plain files only; pushes containing symlinks are rejected by
+    the pre-receive hook and any that exist are skipped when indexing."""
+    return [path for mode, path in list_tree_entries(repo_path, rev) if mode == GIT_SYMLINK_MODE]
+
+
+logger = logging.getLogger(__name__)
+_reported_repo_failures = set()
+
+
+def _report_repo_failure(repo, reason):
+    """Warn (once per process per repo+reason) that a repo could not be listed.
+
+    wikihub-325p: list_files_in_repo used to return [] silently for a missing
+    or unreadable repo, so an owner whose authoritative repo broke saw an empty
+    profile/sidebar with nothing in the logs. Callers still get [] (they
+    tolerate it), but ops now get a line naming the repo.
+    """
+    key = (repo, reason)
+    if key in _reported_repo_failures:
+        return
+    _reported_repo_failures.add(key)
+    logger.warning("git ls-tree failed for %s: %s", repo, reason)
+
+
 def list_files_in_repo(username, slug, public=False):
-    """list all files in HEAD of a bare repo."""
+    """list all regular files in HEAD of a bare repo (symlinks excluded)."""
     repo = _repo_path(username, slug, public=public)
     if not os.path.isdir(repo):
+        _report_repo_failure(repo, "repository directory missing")
         return []
     try:
-        output = _git(repo, "ls-tree", "-r", "--name-only", "HEAD")
-        return [f.strip() for f in output.split("\n") if f.strip()]
-    except subprocess.CalledProcessError:
+        return [path for mode, path in list_tree_entries(repo) if mode != GIT_SYMLINK_MODE and path.strip()]
+    except subprocess.CalledProcessError as e:
+        stderr = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        _report_repo_failure(repo, stderr.strip() or f"exit {e.returncode}")
         return []
 
 
@@ -403,7 +573,7 @@ SCHEMA_TEMPLATES = {
         "```yaml\n"
         "---\n"
         "title: Page Title\n"
-        "visibility: public | private | unlisted\n"
+        "visibility: public | public-edit | private | unlisted | unlisted-edit\n"
         "tags: [topic1, topic2]\n"
         "---\n"
         "```\n\n"
@@ -504,15 +674,17 @@ def scaffold_wiki(username, slug, template="freeform"):
             "#\n"
             "# Rules are glob patterns. Most-specific pattern wins. Default is private.\n"
             "#\n"
-            "# Visibility: private | public | public-edit | unlisted | unlisted-edit\n"
+            "# Visibility: private | public-view | public-edit | unlisted-view | unlisted-edit\n"
+            "# Aliases:    public -> public-view, unlisted -> unlisted-view\n"
+            "# Frontmatter stores page visibility: public | public-edit | private | unlisted | unlisted-edit\n"
             "# Grants:     @user:read | @user:edit\n"
             "#\n"
             "# Examples:\n"
             "#   * private                      # everything private (the default)\n"
-            "#   wiki/** public                 # publish the wiki/ subtree\n"
+            "#   wiki/** public-view            # publish the wiki/ subtree\n"
             "#   wiki/secret.md private         # override: this one stays private\n"
             "#   wiki/collab.md public-edit     # anyone can edit this page\n"
-            "#   drafts/** unlisted             # accessible by URL, not indexed\n"
+            "#   drafts/** unlisted-view        # accessible by URL, not indexed\n"
             "#\n"
             "\n"
             "* private\n"

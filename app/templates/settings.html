@@ -422,6 +422,35 @@
     </div>
 
     <div class="settings-stack">
+      {% if ideaflow_login_enabled %}
+      <section class="settings-card">
+        <div class="settings-card-header">
+          <h2>Connected accounts</h2>
+          {% if ideaflow_identity %}
+          <p>You can sign in to this WikiHub account with Ideaflow.</p>
+          {% else %}
+          <p>Ideaflow connects automatically when you continue with it using this account's verified email.</p>
+          {% endif %}
+        </div>
+        <div class="settings-card-body">
+          {% if ideaflow_identity %}
+          <div class="settings-meta-row">
+            <div>
+              <label>Ideaflow ID</label>
+            </div>
+            <div class="settings-meta-value" data-ideaflow-status="connected">Connected{% if ideaflow_identity.email %} &middot; {{ ideaflow_identity.email }}{% endif %}</div>
+          </div>
+          {% else %}
+          <div class="settings-cta-grid">
+            <a rel="nofollow" href="{{ url_for('auth.ideaflow_link') }}" class="settings-link-card" data-ideaflow-status="not-connected">
+              <strong>Connect Ideaflow</strong>
+              <span>Use this if your Ideaflow account has a different email. Ideaflow will ask which account to connect, so we never connect one left signed in by someone else.</span>
+            </a>
+          </div>
+          {% endif %}
+        </div>
+      </section>
+      {% endif %}
       <section class="settings-card">
         <div class="settings-card-header">
           <h2>Agent access</h2>

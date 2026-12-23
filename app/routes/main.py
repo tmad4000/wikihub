@@ -1,13 +1,22 @@
+from types import SimpleNamespace
+from collections import defaultdict
+
+from sqlalchemy import or_
+
 from app.postgres_git import repo_directory
 from flask import current_app, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import login_required, logout_user, current_user
 
 from app import db
+from app.auth_utils import security_event, set_user_email
 from app.acl import grants_for_user, list_all_grants, parse_acl
-from app.discovery import discoverable_page_for_wiki, visible_wikis_for_owner
+from app.discovery import DISCOVERABLE_VISIBILITIES, discoverable_page_for_wiki, discoverable_wiki_ids, visible_wikis_for_owner
 from app.git_sync import read_file_from_repo
-from app.models import Wiki, Page, ApiKey, User, Star, Fork, MagicLoginToken, UsernameRedirect, utcnow
+from app.models import Wiki, Page, ApiKey, User, Star, Fork, MagicLoginToken, UsernameRedirect, ExternalIdentity, utcnow
+from app.page_utils import content_page_path_filter, is_content_page_path
 from app.routes import main_bp
+from app.trust import trusted_user_clause
+from app.curation import not_curated_against, positive_wiki_ids
 import os
 import shutil
 from app.wiki_ops import delete_wiki_repos
@@ -16,8 +25,6 @@ from app.wiki_ops import delete_wiki_repos
 @main_bp.route("/")
 def index():
     from app.models import Wiki, Page
-    from app.discovery import discoverable_wiki_ids
-
     # agent content negotiation: if the client asks for markdown, serve AGENTS.md
     # directly instead of the human landing page. wikihub-55jv
     accept = request.headers.get("Accept", "")
@@ -41,17 +48,51 @@ def index():
     return resp
 
 
+# Served identically on the apex, every user/wiki subdomain and custom domain
+# (/robots.txt is a global path in SubdomainMiddleware), so the auth rules
+# cover all hosts.
+_ROBOTS_TXT = """User-agent: *
+# Sign-in/sign-up endpoints start an OAuth round trip at id.ideaflow.app;
+# crawlers following them only generate authorize traffic.
+Disallow: /auth/
+Disallow: /login
+Disallow: /signup
+Disallow: /logout
+"""
+
+
+@main_bp.route("/robots.txt")
+def robots_txt():
+    return current_app.response_class(_ROBOTS_TXT, mimetype="text/plain")
+
+
+@main_bp.route("/curation")
+def curation_policy():
+    """What a "Curated against" notice means (wikihub-f3b7)."""
+    return render_template("curation.html")
+
+
 @main_bp.route("/roadmap")
 def roadmap():
     return render_template("roadmap.html")
 
 
+@main_bp.route("/offline.html")
+def offline_page():
+    """PWA offline fallback. Service worker hands this out when navigation fetch fails."""
+    return render_template("offline.html"), 200
+
+
 @main_bp.route("/explore")
 def explore():
-    # Editorial picks: curated wikis that represent the best of wikihub
+    # Editorial picks: the official wiki, then wikis with a positive curation
+    # judgement (featured / official / editor_pick; wikihub-f3b7, wikihub-b8i).
+    # Picks must still be discoverable, so a negative judgement or an
+    # untrusted owner removes a pick.
     _EDITORIAL_PICKS = [
         ("wikihub", "wikihub"),
     ]
+    public_wiki_ids = discoverable_wiki_ids(("public", "public-edit"))
     editorial = []
     for owner_name, slug in _EDITORIAL_PICKS:
         wiki = (
@@ -61,13 +102,13 @@ def explore():
         )
         if wiki:
             editorial.append(wiki)
+    picked = [wid for wid in positive_wiki_ids() if wid in public_wiki_ids]
+    if picked:
+        by_id = {w.id: w for w in Wiki.query.filter(Wiki.id.in_(picked)).all()}
+        seen = {w.id for w in editorial}
+        editorial.extend(by_id[wid] for wid in picked if wid in by_id and wid not in seen)
     # All wikis with at least one public page, excluding editorial
     editorial_ids = {wiki.id for wiki in editorial}
-    public_wiki_ids = (
-        db.session.query(Page.wiki_id)
-        .filter(Page.visibility.in_(["public", "public-edit"]))
-        .distinct()
-    )
     all_wikis = (
         Wiki.query.filter(Wiki.id.in_(public_wiki_ids))
         .order_by(Wiki.updated_at.desc())
@@ -85,9 +126,136 @@ def explore():
     )
 
 
+def _global_activity_query():
+    """Pages across PUBLIC wikis only, newest activity first.
+
+    Strict no-leak: filtered at the query level to DISCOVERABLE_VISIBILITIES
+    (public / public-view / public-edit). Unlisted, private, and
+    public-edit-private-page content never appears here. Joined to Wiki + User
+    so callers get owner/wiki without N+1 lookups.
+    """
+    from app.discovery import DISCOVERABLE_VISIBILITIES
+
+    return (
+        db.session.query(Page, Wiki, User)
+        .join(Wiki, Page.wiki_id == Wiki.id)
+        .join(User, Wiki.owner_id == User.id)
+        .filter(Page.visibility.in_(DISCOVERABLE_VISIBILITIES))
+        .filter(content_page_path_filter(Page.path))
+        .filter(trusted_user_clause())
+        .filter(not_curated_against(wiki_id_col=Wiki.id, page_id_col=Page.id))
+        .order_by(Page.updated_at.desc(), Page.id.desc())
+    )
+
+
+def _content_activity_window(query, offset, limit):
+    results = []
+    content_seen = 0
+    sql_offset = 0
+    batch_size = 100
+    needed = offset + limit
+
+    while len(results) < limit:
+        batch = query.offset(sql_offset).limit(batch_size).all()
+        if not batch:
+            break
+
+        for page, wiki, user in batch:
+            if not is_content_page_path(page.path):
+                continue
+            if content_seen < offset:
+                content_seen += 1
+                continue
+            results.append((page, wiki, user))
+            content_seen += 1
+            if len(results) >= limit:
+                break
+
+        sql_offset += len(batch)
+        if len(batch) < batch_size:
+            break
+        if content_seen >= needed and len(results) >= limit:
+            break
+
+    return results
+
+
+@main_bp.route("/activity")
+def activity():
+    """Site-wide activity feed across public wikis. Paginated."""
+    from app.feeds import activity_entry
+
+    try:
+        page_num = max(1, int(request.args.get("page", 1)))
+    except (TypeError, ValueError):
+        page_num = 1
+    per_page = 40
+
+    query = _global_activity_query()
+    start = (page_num - 1) * per_page
+    window = _content_activity_window(query, start, per_page + 1)
+    rows = window[:per_page]
+    has_next = len(window) > per_page
+    pages = page_num + 1 if has_next else (page_num if rows else max(page_num - 1, 0))
+    pagination = SimpleNamespace(
+        items=rows,
+        page=page_num,
+        pages=pages,
+        has_prev=page_num > 1,
+        has_next=has_next,
+        prev_num=page_num - 1,
+        next_num=page_num + 1,
+    )
+    entries = [
+        activity_entry(page, wiki, user.username, request.host_url)
+        for (page, wiki, user) in pagination.items
+    ]
+    return render_template(
+        "activity.html",
+        entries=entries,
+        pagination=pagination,
+        rss_url="/activity.rss",
+    )
+
+
+@main_bp.route("/activity.rss")
+def activity_rss():
+    """RSS 2.0 feed for the global public activity feed."""
+    from app.feeds import activity_entry, render_rss
+
+    rows = _content_activity_window(_global_activity_query(), 0, 50)
+    entries = [
+        activity_entry(page, wiki, user.username, request.host_url)
+        for (page, wiki, user) in rows
+    ]
+    site = request.host_url.rstrip("/")
+    xml = render_rss(
+        feed_title="WikiHub — recent activity",
+        feed_link=f"{site}/activity",
+        self_url=f"{site}/activity.rss",
+        description="Recent page creations and updates across public WikiHub wikis.",
+        entries=entries,
+    )
+    return current_app.response_class(xml, mimetype="application/rss+xml")
+
+
+PEOPLE_SORTS = (
+    ("recent", "Recently edited"),
+    ("pages", "Most pages"),
+    ("stars", "Most stars"),
+    ("newest", "Newest"),
+    ("name", "A–Z"),
+)
+_PEOPLE_SORT_KEYS = {key for key, _label in PEOPLE_SORTS}
+
+
 @main_bp.route("/people")
 def people_index():
-    return render_template("people.html", people=_people_directory())
+    # wikihub-hnp4: URL-driven sort so links are shareable; invalid → recent.
+    sort = request.args.get("sort", "recent")
+    if sort not in _PEOPLE_SORT_KEYS:
+        sort = "recent"
+    return render_template("people.html", people=_people_directory(sort=sort), sort=sort, sorts=PEOPLE_SORTS)
 
 
 @main_bp.route("/settings")
@@ -99,11 +267,15 @@ def settings():
         Wiki.query.filter(Wiki.owner_id == current_user.id, Wiki.slug != current_user.username)
         .count()
     )
+    ideaflow_identity = ExternalIdentity.query.filter_by(
+        user_id=current_user.id, issuer=current_app.config["IDEAFLOW_OIDC_ISSUER"]
+    ).first()
     return render_template(
         "settings.html",
         api_keys=api_keys,
         personal_wiki=personal_wiki,
         project_count=project_count,
+        ideaflow_identity=ideaflow_identity,
     )
 
 
@@ -117,13 +289,10 @@ def claim_email_web():
     existing = User.query.filter_by(email=email).first()
     if existing and existing.id != current_user.id:
         return {"error": "conflict", "message": "Email already claimed"}, 409
-    current_email = (current_user.email or "").strip().lower()
-    email_changed = current_email != email
-
-    current_user.email = email
-    if email_changed:
-        current_user.email_verified_at = None
+    email_changed = set_user_email(current_user, email)
     db.session.commit()
+    if email_changed:
+        security_event("account.email_change", "success", user_id=current_user.id, via="web", email=email)
 
     if email_changed:
         from app.routes.auth import send_verification_if_needed
@@ -151,6 +320,7 @@ def shared():
             Page.wiki_id == wiki.id,
             Page.visibility.in_(("unlisted", "unlisted-edit")),
         ).all()
+        unlisted = [page for page in unlisted if is_content_page_path(page.path)]
         if grants or unlisted:
             shared_by_me.append({
                 "wiki": wiki,
@@ -192,6 +362,7 @@ def delete_account_api():
     """legacy JSON-body delete — /settings/delete-account is the primary path."""
     data = request.get_json(silent=True) or {}
     if data.get("confirm") != current_user.username:
+        security_event("account.delete", "failure", user_id=current_user.id, reason="confirm_mismatch")
         return {"error": "bad_request", "message": "Type your username to confirm"}, 400
 
     user_id = current_user.id
@@ -222,6 +393,7 @@ def delete_account_api():
 
     db.session.delete(current_user._get_current_object())
     db.session.commit()
+    security_event("account.delete", "success", user_id=user_id, wikis_deleted=len(wikis))
 
     logout_user()
     return jsonify({"deleted": True})
@@ -278,18 +450,65 @@ def get_user_llm_key(user):
         return None
 
 
-def _people_directory(limit=None):
-    cards = []
+def _people_page_stats(visibility, viewer_id):
+    """{owner_id: (page_count, last_edit)} over pages the viewer may discover.
 
-    for user in User.query.order_by(User.created_at.asc()).all():
-        visible_wikis = visible_wikis_for_owner(user, current_user)
+    One grouped query (wikihub-hnp4). Anonymous viewers count only
+    discoverable page visibilities, so an unlisted/private edit never moves
+    someone up "Recently edited"; a signed-in viewer also counts their own.
+    """
+    from sqlalchemy import func
+
+    page_visibility = Page.visibility.in_(DISCOVERABLE_VISIBILITIES)
+    if viewer_id is not None:
+        page_visibility = or_(page_visibility, Wiki.owner_id == viewer_id)
+    rows = (
+        db.session.query(Wiki.owner_id, func.count(Page.id), func.max(Page.updated_at))
+        .join(Page, Page.wiki_id == Wiki.id)
+        .filter(visibility, page_visibility, content_page_path_filter(Page.path))
+        .group_by(Wiki.owner_id)
+        .all()
+    )
+    return {owner_id: (count, last_edit) for owner_id, count, last_edit in rows}
+
+
+def _people_sort_meta(card, sort):
+    from app.feeds import relative_time
+
+    if sort == "recent":
+        return f"Edited {relative_time(card['last_edit'])}" if card["last_edit"] else "No public edits"
+    if sort == "pages":
+        n = card["page_count"]
+        return f"{n} {'page' if n == 1 else 'pages'}"
+    if sort == "stars":
+        n = card["total_stars"]
+        return f"{n} {'star' if n == 1 else 'stars'}"
+    if sort == "newest":
+        created = card["user"].created_at
+        return f"Joined {created.strftime('%Y-%m')}" if created else ""
+    return None
+
+
+def _people_directory(limit=None, sort=None):
+    cards = []
+    viewer_id = current_user.id if current_user.is_authenticated else None
+    visible_ids = discoverable_wiki_ids()
+    visibility = Wiki.id.in_(visible_ids)
+    if viewer_id is not None:
+        visibility = or_(visibility, Wiki.owner_id == viewer_id)
+    # Compute public discovery once per request, then group the visible rows.
+    # The previous per-owner helper rescanned the entire page index for every user.
+    by_owner = defaultdict(list)
+    for wiki in Wiki.query.filter(visibility).order_by(Wiki.updated_at.desc()).all():
+        by_owner[wiki.owner_id].append(wiki)
+
+    listed = trusted_user_clause()
+    if viewer_id is not None:
+        listed = or_(listed, User.id == viewer_id)
+    for user in User.query.filter(listed).order_by(User.created_at.asc()).all():
+        visible_wikis = by_owner[user.id]
         personal_wiki = next((wiki for wiki in visible_wikis if wiki.slug == user.username), None)
         project_wikis = [wiki for wiki in visible_wikis if wiki.slug != user.username]
-        profile_page = discoverable_page_for_wiki(
-            personal_wiki.id,
-            viewer_is_owner=bool(current_user.is_authenticated and current_user.id == user.id),
-        ) if personal_wiki else None
-
         cards.append(
             {
                 "user": user,
@@ -297,20 +516,53 @@ def _people_directory(limit=None):
                 "project_count": len(project_wikis),
                 "visible_wiki_count": len(visible_wikis),
                 "total_stars": sum(wiki.star_count for wiki in visible_wikis),
-                "profile_excerpt": profile_page.excerpt if profile_page else None,
-                "profile_is_public": bool(profile_page),
+                "profile_excerpt": None,
+                "profile_is_public": False,
                 "latest_wikis": project_wikis[:3],
             }
         )
 
-    cards.sort(
-        key=lambda card: (
-            -card["visible_wiki_count"],
-            -card["total_stars"],
-            card["user"].username.lower(),
-        )
-    )
+    def default_key(card):
+        return (-card["visible_wiki_count"], -card["total_stars"], card["user"].username.lower())
+
+    cards.sort(key=default_key)
+    if sort:
+        stats = _people_page_stats(visibility, viewer_id)
+        for card in cards:
+            card["page_count"], card["last_edit"] = stats.get(card["user"].id, (0, None))
+
+        def ts(dt):
+            return dt.timestamp() if dt else float("-inf")
+
+        sort_keys = {
+            "recent": lambda c: (-ts(c["last_edit"]),),
+            "pages": lambda c: (-c["page_count"],),
+            "stars": lambda c: (-c["total_stars"],),
+            "newest": lambda c: (-ts(c["user"].created_at),),
+            "name": lambda c: ((c["user"].display_name or c["user"].username).casefold(),),
+        }
+        primary = sort_keys.get(sort, sort_keys["recent"])
+        cards.sort(key=lambda c: primary(c) + default_key(c))
+        for card in cards:
+            card["sort_meta"] = _people_sort_meta(card, sort)
 
     if limit is not None:
-        return cards[:limit]
+        cards = cards[:limit]
+    personal_ids = [card["personal_wiki"].id for card in cards if card["personal_wiki"]]
+    if personal_ids:
+        page_visibility = Page.visibility.in_(DISCOVERABLE_VISIBILITIES)
+        if viewer_id is not None:
+            page_visibility = or_(page_visibility, Wiki.owner_id == viewer_id)
+        pages = (Page.query.join(Wiki, Page.wiki_id == Wiki.id)
+                 .filter(Page.wiki_id.in_(personal_ids), Page.path.in_(("index.md", "README.md")),
+                         page_visibility).all())
+        by_wiki = defaultdict(dict)
+        for page in pages:
+            by_wiki[page.wiki_id][page.path] = page
+        for card in cards:
+            wiki = card["personal_wiki"]
+            candidates = by_wiki[wiki.id] if wiki else {}
+            page = candidates.get("index.md") or candidates.get("README.md")
+            card["profile_excerpt"] = page.excerpt if page else None
+            card["profile_is_public"] = bool(page)
     return cards

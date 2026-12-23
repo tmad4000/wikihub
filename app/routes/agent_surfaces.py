@@ -14,27 +14,30 @@ all the cheap discovery endpoints that make wikihub agent-native:
 from flask import Response, current_app, jsonify, render_template, request
 
 from app.models import Wiki, Page, User
+from app.page_utils import content_page_path_filter, is_content_page_path
 from app.routes import main_bp
+from app.trust import trusted_user_clause
+from app.curation import not_curated_against
 from app.url_utils import url_path_from_page_path
 
 
 MCP_TOOLS = [
     {"name": "whoami", "description": "Check auth status"},
-    {"name": "search", "description": "Full-text search across wikis"},
-    {"name": "read_page", "description": "Read a page's content"},
-    {"name": "list_pages", "description": "List pages in a wiki"},
-    {"name": "create_page", "description": "Create a page"},
-    {"name": "update_page", "description": "Replace or patch a page"},
-    {"name": "append_section", "description": "Append a section to a page"},
-    {"name": "delete_page", "description": "Delete a page"},
-    {"name": "set_visibility", "description": "Set page visibility"},
+    {"name": "search", "description": "Full-text search across content pages"},
+    {"name": "read_page", "description": "Read a content page; 404 means missing, 403/401 means restricted"},
+    {"name": "list_pages", "description": "List readable content pages in a wiki"},
+    {"name": "create_page", "description": "Create a page; owner may create .wikihub/acl or .wikihub/sidebar.md (sidebar order + groups)"},
+    {"name": "update_page", "description": "Replace or patch a page; owner may update .wikihub/acl or .wikihub/sidebar.md (sidebar order + groups)"},
+    {"name": "append_section", "description": "Append a section to a content page"},
+    {"name": "delete_page", "description": "Delete a page; owner may delete .wikihub/acl or .wikihub/sidebar.md"},
+    {"name": "set_visibility", "description": "Set content page visibility"},
     {"name": "share", "description": "Grant page/folder/wiki read/edit access"},
     {"name": "unshare", "description": "Revoke page/folder/wiki read/edit access"},
     {"name": "list_grants", "description": "List all sharing grants for a wiki"},
     {"name": "shared_with_me", "description": "List wikis/pages shared with the current user"},
     {"name": "create_wiki", "description": "Create a wiki"},
     {"name": "fork_wiki", "description": "Fork a wiki"},
-    {"name": "commit_log", "description": "Read wiki history"},
+    {"name": "commit_log", "description": "Read content-page wiki history"},
 ]
 
 
@@ -56,23 +59,52 @@ def llms_txt():
         "- Credentials convention: ~/.wikihub/credentials.json (mode 0600) — signup response includes a client_config hint",
         "- Magic sign-in: POST /api/v1/auth/magic-link with Bearer OR {username,password} — returns a one-time browser login URL",
         "- Git: clone/push with https://username:wh_KEY@host/@user/wiki.git",
+        "- Custom domains: GET/POST /api/v1/wikis/{owner}/{slug}/custom-domains; verify or delete by domain ID",
+        "- Published Sheet tables: GET/PUT/DELETE /api/v1/wikis/{owner}/{slug}/data-sources/{table_path}; POST the /refresh suffix for CSV or TSV",
+        "- Ideaflow Ecosystem OAuth connection: https://id.ideaflow.app/agents (verify WikiHub availability after consent; standalone keys still work)",
         "- MCP: /mcp (add to your agent's mcpServers config)",
+        "- Reader assistant (humans in the reader UI): POST /api/v1/wikis/{owner}/{slug}/ask {question, page_path?} answers from pages the caller can read, with cited page links; read-only, server-run, rate-limited. Agents should read pages directly instead.",
+        "- Sidebar order: owners write .wikihub/sidebar.md via the page API (# Heading = group, - [[page|Label]], - folder/, - ... = rest); see /AGENTS.md",
         "- CLI: `pipx install wikihub-cli` then `wikihub signup`, `wikihub write`, `wikihub read`, `wikihub search` (see /AGENTS.md)",
+        "- Private sections: Wrap lines in `<!-- private -->` … `<!-- /private -->` to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports.",
+        "",
+        "## Discovery feeds",
+        "- [Recent activity](/activity): public page creations and updates",
+        "- [Recent activity RSS](/activity.rss): RSS for public page activity",
+        "- Per-wiki RSS: /@user/wiki/activity.rss includes pages readable in that wiki, including unlisted pages reachable by link",
+        "- Curation: GET /api/v1/curation lists editorial judgements (curated against / featured); wiki and page API objects carry a `curation` field and pages a <meta name=\"wikihub:curation\"> tag; see /curation",
         "",
         "## Optional",
     ]
 
-    # list public wikis
-    public_pages = Page.query.filter(
-        Page.visibility.in_(["public", "public-edit"])
-    ).join(Wiki).join(User, Wiki.owner_id == User.id).limit(50).all()
-
     seen_wikis = set()
-    for p in public_pages:
-        wiki_key = f"{p.wiki.owner.username}/{p.wiki.slug}"
-        if wiki_key not in seen_wikis:
-            lines.append(f"- [/@{wiki_key}](/@{wiki_key}): {p.wiki.title or p.wiki.slug}")
-            seen_wikis.add(wiki_key)
+    offset = 0
+    batch_size = 100
+    while len(seen_wikis) < 50:
+        public_pages = (
+            Page.query.filter(Page.visibility.in_(["public", "public-edit"]))
+            .filter(content_page_path_filter(Page.path))
+            .join(Wiki)
+            .join(User, Wiki.owner_id == User.id)
+            .filter(trusted_user_clause())
+            .filter(not_curated_against(wiki_id_col=Wiki.id, page_id_col=Page.id))
+            .order_by(User.username.asc(), Wiki.slug.asc(), Page.path.asc())
+            .offset(offset)
+            .limit(batch_size)
+            .all()
+        )
+        if not public_pages:
+            break
+        for p in public_pages:
+            if not is_content_page_path(p.path):
+                continue
+            wiki_key = f"{p.wiki.owner.username}/{p.wiki.slug}"
+            if wiki_key not in seen_wikis:
+                lines.append(f"- [/@{wiki_key}](/@{wiki_key}): {p.wiki.title or p.wiki.slug}")
+                seen_wikis.add(wiki_key)
+                if len(seen_wikis) >= 50:
+                    break
+        offset += batch_size
 
     return Response("\n".join(lines), content_type="text/plain; charset=utf-8")
 
@@ -88,9 +120,12 @@ def llms_full_txt():
 
     pages = Page.query.filter(
         Page.visibility.in_(["public", "public-edit"])
-    ).join(Wiki).join(User, Wiki.owner_id == User.id).order_by(
+    ).join(Wiki).join(User, Wiki.owner_id == User.id).filter(trusted_user_clause()).filter(
+        not_curated_against(wiki_id_col=Wiki.id, page_id_col=Page.id)
+    ).order_by(
         User.username, Wiki.slug, Page.path
     ).all()
+    pages = [page for page in pages if is_content_page_path(page.path)]
 
     current_wiki = None
     for p in pages:
@@ -198,6 +233,21 @@ be retrieved later. Your username is also in the response — you'll need it for
 
 Use the key as `Authorization: Bearer wh_...` on all subsequent requests.
 
+## capabilities & quotas
+
+Agents can inspect the authenticated account's effective limits before creating
+resources:
+
+```
+GET /api/v1/me/capabilities
+Authorization: Bearer wh_...
+```
+
+The response includes `quotas.max_wikis_per_user`, which is the caller's
+effective wiki cap: the server default unless a per-user override is set. Wiki
+create and fork requests return `429 too_many` when that effective cap is
+reached.
+
 ## save credentials (agent convention)
 
 Agents on the same machine share API keys via a well-known file:
@@ -261,6 +311,11 @@ Response: `{"login_url": "https://wikihub.md/auth/magic/wl_...", "expires_at": "
 The link is short-lived (15 min default) and single-use. Open it in a browser to
 establish a normal web session. The raw API key never ends up in the URL.
 
+People sign in to the website with Ideaflow (`/auth/login`). Existing accounts
+that need a WikiHub password or API key in the browser can use
+`/auth/login/password`; `POST /auth/login` with `username`+`password` or
+`api_key` still works.
+
 ## create a wiki
 
 ```
@@ -296,6 +351,97 @@ Content-Type: application/json
 {"path": "wiki/hello.md", "content": "# Hello\\n\\nContent.", "visibility": "public"}
 ```
 
+Page `visibility` values are `public`, `public-edit`, `private`, `unlisted`,
+and `unlisted-edit`. If omitted, the page inherits from `.wikihub/acl`; ACL-only
+`public-view` and `unlisted-view` directives are stored and reported as
+`public` and `unlisted` page visibility. Unlisted pages are readable by direct
+URL and appear in that wiki's own navigation/sidebar and per-wiki RSS feed for
+viewers who can read them, but stay out of global discovery surfaces such as
+search, explore, global activity, global RSS, and profiles.
+Set frontmatter `pinned: true` to float a readable page to the top of the wiki
+sidebar; pinning never overrides read permissions and there is no dedicated
+pinning API or MCP tool.
+Order and group a wiki's sidebar by writing `.wikihub/sidebar.md` (owner only,
+via the normal page write for that path). `# Heading` starts a group,
+`- [[page]]` / `- [[page|Label]]` lists a page, `- folder/` inserts a folder,
+two-space indents nest, `- [Label](https://...)` adds an external link, and
+`- ...` marks where every unlisted page goes (otherwise they are appended under
+"Other pages" — never hidden). Entries a viewer cannot read are skipped for that
+viewer. Owners can also edit it at `/@owner/wiki/-/sidebar`.
+
+`.wikihub/*` paths are wiki plumbing, not normal pages. Owners may write, patch,
+delete, or revert `.wikihub/acl` through the page API; ACL changes reindex
+inherited visibility and refresh the public mirror. Owners may also write,
+replace, read, or delete `.wikihub/sidebar.md` (sidebar order). Other `.wikihub/*` paths are
+rejected by generic page writes and hidden from page lists, search/discovery,
+backlinks, history, zip exports, agent context, and public git mirrors.
+
+## reader assistant
+
+Reader pages have an **Ask** panel for people without their own agent:
+`POST /api/v1/wikis/{owner}/{slug}/ask` with JSON `{"question": "...", "page_path": "guide.md"}`
+returns `{"answer", "citations": [{"n", "path", "title", "url", "quote"}]}`.
+It reads only pages the caller (anonymous, grantee or owner) can read, private
+sections stay owner-only, every `[n]` links to a page the caller can open, and
+it cannot write. It runs on the server's model key and is rate-limited; agents
+with a key should use the page and search APIs or MCP directly.
+
+## custom domains
+
+Wiki owners manage hostnames with these authenticated REST endpoints:
+
+```
+GET|POST /api/v1/wikis/{owner}/{slug}/custom-domains
+POST /api/v1/wikis/{owner}/{slug}/custom-domains/{domain_id}/verify
+DELETE /api/v1/wikis/{owner}/{slug}/custom-domains/{domain_id}
+```
+
+Creation returns the TXT verification record and DNS target. Verification proves
+ownership; an operator activates the hostname after its HTTPS certificate is ready.
+Only one external hostname per wiki is active/canonical at a time. Custom domains
+are the public-reading surface; authenticated reads remain on `*.wikihub.md` so
+the WikiHub session cookie and collaborator ACL access are preserved.
+
+## CSV, TSV, and published Google Sheets
+
+Committed `.csv` and `.tsv` files render as tables in the browser and remain
+available byte-for-byte with `?raw=1`. Owners can connect a public Google Sheet
+to a CSV or TSV path and commit refreshed exports to Git:
+
+```
+GET|PUT|DELETE /api/v1/wikis/{owner}/{slug}/data-sources/{table_path}
+POST /api/v1/wikis/{owner}/{slug}/data-sources/{table_path}/refresh
+```
+
+`PUT` accepts `{"source_url":"https://docs.google.com/spreadsheets/d/..."}`.
+Source configuration is private wiki plumbing; refreshed table data keeps the
+target page's existing ACL visibility.
+
+## poll page metadata
+
+when a client only needs to know whether a readable page changed, use the
+lightweight metadata form of the page-read endpoint:
+
+```
+GET /api/v1/wikis/your-name/my-wiki/pages/wiki/hello.md?meta=1
+Authorization: Bearer wh_...
+```
+
+response:
+
+```json
+{"path": "wiki/hello.md", "content_hash": "...", "updated_at": "..."}
+```
+
+the response omits page content and enforces the same read permissions as a full
+page read.
+
+Read failures distinguish missing from restricted content. A truly missing page
+returns `404 not_found`; an existing page the caller cannot read returns
+`403 forbidden` for authenticated callers, or `401 authentication_required`
+with `WWW-Authenticate` for anonymous API/markdown callers. Restricted responses
+intentionally confirm existence but never include title, content, or frontmatter.
+
 ## git clone & push
 
 every wiki is a real git repo. use your API key as the password:
@@ -309,24 +455,164 @@ git remote add wikihub https://your-name:wh_YOUR_KEY@wikihub.md/@your-name/my-wi
 git push wikihub main
 ```
 
-push markdown files and they go live instantly.
+push markdown files and they go live instantly. Pushing `.wikihub/acl` refreshes
+inherited page visibility and the public mirror; other `.wikihub/*` files remain
+internal plumbing and are not exposed as pages.
 
-## MCP endpoint
+## Ideaflow Ecosystem shared connection
 
-add this to your Claude Code or MCP-compatible agent config:
+Use https://id.ideaflow.app/agents for the shared OAuth connector. Choose
+WikiHub read access and optional write access, then verify the linked account
+and a read-only query. Availability depends on deployed adapter configuration.
+Existing WikiHub keys and the standalone MCP endpoint below remain valid.
+The gateway delegates short-lived, body-bound assertions to
+`POST /api/connector/mcp`; do not send another app's API key there. A missing
+account link requires normal WikiHub sign-in or explicit account linking, never
+email matching. Shared access cannot register accounts or mint API keys.
 
-```json
-{
-  "mcpServers": {
-    "wikihub": {
-      "url": "https://wikihub.md/mcp",
-      "headers": {"Authorization": "Bearer wh_YOUR_KEY"}
-    }
-  }
-}
+## MCP endpoint — Claude Connector
+
+WikiHub ships a Model Context Protocol server that lets Claude Desktop,
+Claude Code, ChatGPT, Cursor, and any other MCP-compatible client read and
+write your wikis with your own API key. **It's a standalone node service
+hosted at `mcp.wikihub.md`, separate from the Flask app** — source is in
+`mcp-server/` in the repo (TypeScript, 19 tools, per-request auth isolation,
+ported from the noos MCP server).
+
+**Hosted endpoint:** `https://mcp.wikihub.md/mcp`
+**Health check:** `curl https://mcp.wikihub.md/healthz` → `{"status":"ok"}`
+
+### Authentication — no OAuth, no client ID
+
+The server accepts your existing `wh_...` API key via any of:
+
+1. `Authorization: Bearer wh_...` header (preferred)
+2. `x-api-key: wh_...` header
+3. `?key=wh_...` query param (fallback for Claude Desktop custom-connector UIs that only expose OAuth fields)
+4. `WIKIHUB_API_KEY` env (for the stdio transport)
+
+There is no OAuth flow, no client-ID registration, no OIDC discovery.
+`/.well-known/oauth-authorization-server` and friends all return 404 by design,
+because one-shot agent onboarding (§1 of this doc) is the core principle.
+
+### Tool surface (19 tools)
+
+Read (auth optional on public content):
+`wikihub_whoami`, `wikihub_search`, `wikihub_get_page`, `wikihub_list_pages`,
+`wikihub_get_wiki`, `wikihub_commit_log`, `wikihub_shared_with_me`.
+
+Write (auth required, except anonymous posts on public-edit wikis):
+`wikihub_create_wiki`, `wikihub_create_page`, `wikihub_update_page`,
+`wikihub_append_section`, `wikihub_delete_page`, `wikihub_set_visibility`,
+`wikihub_share`, `wikihub_list_grants`, `wikihub_fork_wiki`,
+`wikihub_register_agent`.
+
+ChatGPT Deep Research aliases: `search`, `fetch` (composite-id `owner/slug:path`).
+
+### Claude Code (stdio — recommended for local dev)
+
+```bash
+claude mcp add -s user wikihub -- \\
+  env WIKIHUB_API_KEY=wh_YOUR_KEY node /path/to/wikihub/mcp-server/dist/index.js
 ```
 
-`wikihub mcp-config` (from the CLI) prints this snippet pre-filled with your saved key.
+Or via the remote HTTP transport (no local build):
+
+```bash
+claude mcp add -s user wikihub --transport http \\
+  --header "Authorization: Bearer wh_YOUR_KEY" \\
+  https://mcp.wikihub.md/mcp
+```
+
+### Claude Desktop / Claude.ai (custom connector — no local install)
+
+Settings → Connectors → Add custom connector:
+
+- **Name:** WikiHub
+- **URL:** `https://mcp.wikihub.md/mcp`
+- **Custom headers:** `Authorization: Bearer wh_YOUR_KEY`
+
+If your build's custom-connector UI only exposes OAuth fields, append the
+key as a query parameter instead: `https://mcp.wikihub.md/mcp?key=wh_YOUR_KEY`.
+
+### ChatGPT (custom connector / Deep Research)
+
+Available on Pro, Plus, Business, Enterprise, and Education plans. Three
+toggles — one required, two strongly recommended.
+
+**1. Enable developer mode (required for custom MCP):**
+Settings → Apps & Connectors → Advanced → **Developer mode** → On.
+Confirm the warning. Without this, ChatGPT will not accept unverified MCP
+servers.
+
+**2. Add the connector:**
+Settings → Apps & Connectors → **Add new connector**
+- **Name:** WikiHub
+- **MCP Server URL:** `https://mcp.wikihub.md/mcp`
+- **Authentication:** custom header, `Authorization: Bearer wh_YOUR_KEY`
+- Check "I trust this application" → **Create**
+
+**3. Enable connector search (recommended):**
+Settings → Personalization → Advanced → **Connector search** → On.
+Lets ChatGPT auto-query WikiHub without an explicit `@WikiHub` each turn.
+You can still force it with `@WikiHub` or the Tools menu.
+
+**4. Enable reference chat history (recommended):**
+Settings → Personalization → **Reference chat history** → On.
+Carries context across sessions — compounds well with a WikiHub wiki used
+as durable memory. Note: this shares a toggle with "Reference saved
+memories" — turning one off turns both off.
+
+To use in a chat: open the composer's Developer-mode picker (or Tools
+menu), select **WikiHub**, and ask. Deep Research uses the `search` /
+`fetch` tool pair automatically.
+
+### Legacy /mcp endpoint on wikihub.md
+
+The hand-rolled Flask `/mcp` JSON-RPC dispatcher at `https://wikihub.md/mcp`
+still exists for backwards compatibility but requires CSRF bypass and does
+not support SSE streaming. **Prefer `mcp.wikihub.md/mcp` for all new work.**
+
+### CLI helper
+
+```bash
+wikihub mcp-config   # prints the stdio mcpServers JSON pre-filled with your saved key
+```
+
+## skill — /wikihub-build (personal LLM wiki compiler)
+
+A checked-in skill at `skills/wikihub-build/SKILL.md` in the repo ports Farza
+Majeed's canonical `/wiki` skill (the one everyone at the AGI House LLM Wiki
+event is using) to WikiHub's hosted storage. Instead of local `raw/` and
+`wiki/` directories, it writes to two private WikiHub wikis over MCP —
+`@you/personal-wiki-raw` for source entries and `@you/personal-wiki` for the
+compiled knowledge base. Same Karpathy three-layer pattern, same writing
+standards, same ingest/absorb/query/cleanup/breakdown/status commands.
+
+Install once:
+
+```bash
+mkdir -p ~/.claude/skills/wikihub-build
+curl -fsSL https://raw.githubusercontent.com/tmad4000/wikihub/main/skills/wikihub-build/SKILL.md \\
+  > ~/.claude/skills/wikihub-build/SKILL.md
+```
+
+Then invoke inside Claude Code with `/wikihub-build ingest`, `/wikihub-build absorb all`,
+`/wikihub-build query <question>`, etc. Claude Desktop / Claude.ai discover it
+when you mention the skill name in chat. The MCP connector above must be
+loaded in the same client — the skill is the orchestration, the connector
+provides the tools.
+
+Comparison with Farza's original local-files skill:
+
+| | Farza (`/wiki`) | WikiHub (`/wikihub-build`) |
+|---|---|---|
+| Storage | `raw/` + `wiki/` folders on disk | Two hosted WikiHub wikis via MCP |
+| Backlinks | `_backlinks.json` rebuilt from grep | Native `Wikilink` model — free |
+| Visibility | Publish = git push | Per-page `wikihub_set_visibility` |
+| Multi-machine | Diverges | Single source of truth (hosted) |
+| Portability | Copy the folder | Every page has a stable public URL |
+| Sharing | Whole-repo access | Per-page / per-folder ACL |
 
 ## CLI
 
@@ -354,10 +640,62 @@ Auth order: `--api-key` flag → `WIKIHUB_*` env vars → `~/.wikihub/credential
 `Accept: text/markdown` on any page URL returns raw markdown.
 Or append `.md` to the URL.
 
+For rendered HTML without the full reader chrome, append `?fragment=1` to a
+page URL. The response is JSON `{title, html, url, path}` for the article body
+only and uses the same ACL checks as the full page route.
+For markdown, fragment, and full-page reads, a genuinely missing path stays 404;
+an existing path outside your access returns the restricted 403/401 signal
+without page fields.
+
+## hosting non-markdown files
+
+You can store any file (images, PDFs, CSV, HTML, etc.) in a wiki and it is
+served at its URL. Known-safe types (images, PDF, text, audio/video) render
+inline with their natural Content-Type. Everything else downloads.
+
+`.html` files are a special case: by default they **download** (served as
+`application/octet-stream` + `Content-Disposition: attachment`) to prevent
+stored-XSS against other users' sessions. To serve an HTML page/slideshow
+**inline** (as `text/html`), the wiki owner opts the path in by listing it in
+a `.wikihub/serve-inline` file in the repo — one glob pattern per line, same
+globbing as `.wikihub/acl`:
+
+```
+# .wikihub/serve-inline — owner opt-in to render HTML inline
+decks/*.html
+demos/slideshow.html
+```
+
+Opted-in HTML is served as `text/html` but hardened with a
+`Content-Security-Policy: sandbox allow-scripts allow-popups allow-forms`
+(rendered in a null origin — no access to wikihub cookies or same-origin DOM)
+and `X-Content-Type-Options: nosniff`.
+
+## private sections
+
+Wrap lines in `<!-- private -->` … `<!-- /private -->` to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports.
+
+```
+<!-- private -->
+### People
+- [[people/Alex]] - met at AGI House
+<!-- /private -->
+```
+
+Markers must sit on their own lines. Markers inside code blocks are literal;
+an unclosed band is private to the end of the file. If a non-owner edit cannot
+be merged around the owner's private sections, the API answers 409
+`{"error":"conflict","reason":"private_bands"}` and saves the edit as a
+suggestion. Private sections are not a place for secrets.
+
 ## discovery
 
 - `/llms.txt` — site-wide index
 - `/llms-full.txt` — all public pages
+- `/activity` — recent public page creations and updates
+- `/activity.rss` — RSS for recent public page activity
+- `/@user/wiki/activity.rss` — RSS for pages readable in that wiki, including unlisted pages reachable by link
+- `/api/v1/curation` — editorial curation judgements (`?since=` / `?cursor=` for incremental sync). Content curated against stays readable but carries `<meta name="wikihub:curation" content="negative:REASON">`, noindex, nofollow ugc links, and a `curation` field on wiki/page API objects; it is left out of discovery. See `/curation`.
 - `/.well-known/mcp/server-card.json` — MCP server card
 - `/.well-known/wikihub.json` — bootstrap manifest
 """
@@ -382,6 +720,12 @@ def mcp_server_card():
             "type": "bearer",
             "instructions": "POST /api/v1/accounts to register and get an API key",
         },
+        "documentation": request.host_url.rstrip("/") + "/agents",
+        "rest_api": {
+            "custom_domains": "/api/v1/wikis/{owner}/{slug}/custom-domains",
+            "table_source": "/api/v1/wikis/{owner}/{slug}/data-sources/{table_path}",
+            "refresh_table_source": "/api/v1/wikis/{owner}/{slug}/data-sources/{table_path}/refresh",
+        },
         "tools": MCP_TOOLS,
     })
 
@@ -395,6 +739,7 @@ def mcp_discovery():
             "name": "wikihub",
             "url": request.host_url.rstrip("/") + "/mcp",
             "transport": "streamable-http",
+            "documentation": request.host_url.rstrip("/") + "/agents",
         }],
     })
 
@@ -426,6 +771,11 @@ def wikihub_bootstrap():
         "signup_url": base + "/api/v1/accounts",
         "docs_url": base + "/agents",
         "llms_txt": base + "/llms.txt",
+        "endpoints": {
+            "custom_domains": base + "/api/v1/wikis/{owner}/{slug}/custom-domains",
+            "table_source": base + "/api/v1/wikis/{owner}/{slug}/data-sources/{table_path}",
+            "refresh_table_source": base + "/api/v1/wikis/{owner}/{slug}/data-sources/{table_path}/refresh",
+        },
         "cli": {
             "name": "wikihub-cli",
             "install": "pipx install wikihub-cli",
@@ -439,12 +789,21 @@ def wikihub_bootstrap():
 def wiki_llms_txt(username, slug):
     owner = User.query.filter_by(username=username).first_or_404()
     wiki = Wiki.query.filter_by(owner_id=owner.id, slug=slug).first_or_404()
+    from app.auth_utils import get_current_user_from_request
+    from app.discovery import viewer_can_read_wiki
+    viewer = get_current_user_from_request()  # session or Bearer key: owners via API keep access
+    if not viewer_can_read_wiki(wiki, viewer, owner=owner):
+        # private wiki: say it is restricted (not 404), never print its title
+        status = 403 if viewer else 401
+        return Response("This wiki is restricted — it exists but you don't have access.\n", status=status,
+                        content_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-store"})
     pages = (
         Page.query.filter_by(wiki_id=wiki.id)
         .filter(Page.visibility.in_(["public", "public-edit"]))
         .order_by(Page.path.asc())
         .all()
     )
+    pages = [page for page in pages if is_content_page_path(page.path)]
     lines = [
         f"# @{owner.username}/{wiki.slug}",
         f"> {wiki.title or wiki.slug}",
@@ -467,6 +826,7 @@ def wiki_llms_full_txt(username, slug):
         .order_by(Page.path.asc())
         .all()
     )
+    pages = [page for page in pages if is_content_page_path(page.path)]
     lines = [f"# @{owner.username}/{wiki.slug} — full index", ""]
     for page in pages:
         lines.append(f"## {page.title or page.path}")

@@ -1,22 +1,25 @@
-"""WSGI middleware: rewrite requests arriving on a user or wiki subdomain
+"""WSGI middleware: rewrite requests arriving on a user, wiki, or custom host
 into the canonical /@user/slug URL form before Flask routes see them.
 
 jacobcole.wikihub.md/recipes/pasta  -> PATH_INFO=/@jacobcole/recipes/pasta
 recipes.wikihub.md/pasta            -> PATH_INFO=/@owner/recipes/pasta   (where owner owns the "recipes" subdomain)
+docs.example.com/pasta              -> PATH_INFO=/@owner/wiki/pasta      (where the custom domain maps to that wiki)
 
-Global routes (api, auth, static, agent surfaces, etc.) pass through unchanged
-so users can log in, hit APIs, etc. from any subdomain.
+Global routes (API, auth, static, agent surfaces, etc.) pass through unchanged.
+Built-in hosts retain the normal authenticated surfaces; external custom domains
+are intended for public reading and do not receive the ``*.wikihub.md`` session
+cookie.
 
 The resolved ("host_kind", name) tuple is stashed on request.environ so the
-main app knows when it's being accessed via a subdomain (used later for
+main app knows when it's being accessed via a mapped host (used later for
 choosing canonical URLs in templates).
 """
 
 from typing import Callable, Iterable
 
-from app.subdomains import resolve_host
+from app.subdomains import resolve_host, site_for_host
 
-# prefixes that never get rewritten, even when Host is a user/wiki subdomain.
+# prefixes that never get rewritten, even when Host is a mapped wiki host.
 # these are always routed globally (login, api, agent surfaces, static assets).
 _GLOBAL_PREFIXES = (
     "/api/",
@@ -49,6 +52,11 @@ _GLOBAL_PREFIXES = (
     "/upload",
 )
 
+_GLOBAL_EXACT_PATHS = {
+    "/activity",
+    "/activity.rss",
+}
+
 
 def _should_rewrite(path: str) -> bool:
     if not path.startswith("/"):
@@ -56,6 +64,8 @@ def _should_rewrite(path: str) -> bool:
     # /@<user>/... paths are already canonical — never rewrite, regardless of host.
     # (this lets internal url_for() links keep working on subdomain hosts.)
     if path.startswith("/@"):
+        return False
+    if path in _GLOBAL_EXACT_PATHS:
         return False
     for prefix in _GLOBAL_PREFIXES:
         p = prefix.rstrip("/")
@@ -94,17 +104,5 @@ class SubdomainMiddleware:
         return self.wsgi_app(environ, start_response)
 
     def _prefix_for(self, resolved) -> str:
-        kind, name = resolved
-        if kind == "user":
-            return f"/@{name}"
-        if kind == "wiki":
-            # need to look up owner to build /@owner/slug prefix
-            from app.models import Wiki, User
-            wiki = Wiki.query.filter(Wiki.subdomain == name).first()
-            if not wiki:
-                return ""
-            owner = User.query.get(wiki.owner_id)
-            if not owner:
-                return ""
-            return f"/@{owner.username}/{wiki.slug}"
-        return ""
+        site = site_for_host(*resolved)
+        return site["prefix"] if site else ""

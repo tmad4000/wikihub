@@ -57,6 +57,57 @@ wikihub search "hello" --wiki you/notes
 | `mcp-config` | Print `mcpServers` JSON to wire WikiHub's MCP endpoint into an agent. |
 | `version` | Print CLI version. |
 
+`write` and `publish` accept `--visibility public|public-edit|private|unlisted|unlisted-edit`.
+When omitted, page visibility inherits from `.wikihub/acl`; ACL-only
+`public-view` and `unlisted-view` directives are returned as page-level
+`public` and `unlisted`. Unlisted pages are readable by direct URL and appear
+in that wiki's own navigation/sidebar and per-wiki RSS feed for viewers who can
+read them, but remain excluded from global discovery surfaces such as search,
+explore, global activity, global RSS, and profiles.
+To pin a page in the wiki sidebar, include `pinned: true` in the page
+frontmatter and write or publish the full markdown file again. Pinning only
+affects readable pages; it does not grant access.
+To order and group the sidebar, the wiki owner writes `.wikihub/sidebar.md`
+(`wikihub write` / `publish` / `rm` accept that path): `# Heading` starts a
+group, `- [[page]]` or `- [[page|Label]]` lists a page, `- folder/` inserts a
+folder, two-space indents nest, `- [Label](https://...)` adds an external link,
+and `- ...` marks where unlisted pages go (otherwise they are appended under
+"Other pages" — never hidden).
+
+`.wikihub/*` paths are wiki plumbing rather than normal pages. `wikihub write`,
+`publish`, and `rm` may target `.wikihub/acl` (and `.wikihub/sidebar.md`) when the active profile owns the
+wiki; ACL writes reindex inherited page visibility and refresh the public
+mirror. Other `.wikihub/*` paths are rejected by the generic page API and are
+excluded from `ls`, `read`, search/discovery, history, zip exports, agent
+context, and public git mirrors.
+
+## Custom domains and table sources
+
+These owner-only management operations are currently REST-only; the CLI command
+registry does not expose dedicated subcommands for them:
+
+```text
+GET|POST /api/v1/wikis/{owner}/{slug}/custom-domains
+POST /api/v1/wikis/{owner}/{slug}/custom-domains/{domain_id}/verify
+DELETE /api/v1/wikis/{owner}/{slug}/custom-domains/{domain_id}
+
+GET|PUT|DELETE /api/v1/wikis/{owner}/{slug}/data-sources/{table_path}
+POST /api/v1/wikis/{owner}/{slug}/data-sources/{table_path}/refresh
+```
+
+Custom-domain creation returns the TXT verification record and DNS target. An
+operator activates one canonical hostname per wiki only after HTTPS is ready;
+public readers use it while signed-in reads stay on `*.wikihub.md` to preserve
+session-based ACL access.
+Table-source `PUT` accepts a public Google Sheets URL as `source_url`; refresh
+commits the exported CSV/TSV and private source metadata to the wiki repository.
+
+`read` uses the REST page-read endpoint's access semantics: a missing page is
+`404 not_found`, while an existing page outside the active profile's read access
+is `403 forbidden` for authenticated callers or `401 authentication_required`
+for anonymous reads. Restricted responses confirm existence but never include
+the page title, content, or frontmatter.
+
 ## Auth
 
 Credentials are read in this order (first wins):

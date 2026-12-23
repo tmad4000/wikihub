@@ -1,6 +1,12 @@
 {% extends "base.html" %}
-{% block title %}{{ page.title or page.path }} — {{ wiki.title or wiki.slug }} — wikihub{% endblock %}
-{% block og_title %}{{ page.title or page.path }} — {{ wiki.title or wiki.slug }}{% endblock %}
+{#- tab title + link preview name the open page first, then its wiki (dedupe
+    when the page IS the wiki's index), then the app. -#}
+{%- set display_title = page_display_title(page, rendered_html) -%}
+{%- set wiki_name = wiki.title or wiki.slug -%}
+{%- set doc_title = display_title if display_title|lower == wiki_name|lower else display_title ~ ' · ' ~ wiki_name -%}
+{% block title %}{{ doc_title }} — wikihub{% endblock %}
+{% block og_title %}{{ doc_title }}{% endblock %}
+{% block og_type %}article{% endblock %}
 {% block og_desc %}{{ page.excerpt or wiki.description or '' }}{% endblock %}
 {% block meta_desc %}{{ page.excerpt or wiki.description or '' }}{% endblock %}
 
@@ -93,6 +99,16 @@
 .sidebar-item:hover .sidebar-icon { color: var(--text-tertiary); }
 .sidebar-vis { margin-left: auto; flex-shrink: 0; color: var(--text-muted); opacity: 0.6; display: inline-flex; }
 .sidebar-item.active .sidebar-icon { color: var(--accent); }
+/* Pinned pages: subtle amber icon at the top of the tree, with a divider
+   between the pinned group and the rest. Pinned items are kept contiguous at
+   the top by both the server sort and the client re-sort, so an adjacent-
+   sibling rule reliably marks the boundary. */
+.sidebar-pinned .sidebar-icon { color: var(--accent); opacity: 0.85; }
+#sidebar-tree > .sidebar-pinned + :not(.sidebar-pinned),
+#async-sidebar > .sidebar-pinned + :not(.sidebar-pinned) {
+  border-top: 1px solid var(--border-default);
+  margin-top: 6px; padding-top: 7px;
+}
 
 .content-wrap { flex: 1; min-width: 0; padding: 32px 20px 80px; }
 @media (min-width: 768px) { .content-wrap { padding: 40px 48px 80px; } }
@@ -162,6 +178,70 @@
   }
   .right-panel-reopen { display: none; }
   .reader-layout.right-collapsed .right-panel-reopen { display: inline-flex; }
+}
+
+/* Side peek (wikihub-9k18) — slide-over preview of an internal link */
+.peek-overlay {
+  position: fixed; inset: 0; z-index: 200;
+  background: rgba(0, 0, 0, 0.4);
+  opacity: 0; transition: opacity 0.18s ease;
+  display: flex; justify-content: flex-end;
+}
+.peek-overlay.open { opacity: 1; }
+.peek-overlay[hidden] { display: none; }
+.peek-panel {
+  width: 46vw; max-width: 820px; min-width: 380px;
+  height: 100%; background: var(--bg-base);
+  border-left: 1px solid var(--border-emphasis);
+  display: flex; flex-direction: column;
+  transform: translateX(24px); transition: transform 0.18s ease;
+  box-sizing: border-box;
+}
+.peek-overlay.open .peek-panel { transform: translateX(0); }
+.peek-head {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 16px; border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+.peek-title {
+  font-weight: 600; font-size: 0.9375rem; color: var(--text-primary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+}
+.peek-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.peek-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: var(--radius-sm);
+  border: 1px solid transparent; background: transparent;
+  color: var(--text-tertiary); cursor: pointer; text-decoration: none;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.peek-btn:hover { background: var(--bg-surface); color: var(--text-primary); border-color: var(--border-default); }
+.peek-copy.copied { color: var(--accent); border-color: var(--border-accent); }
+.peek-body {
+  flex: 1; overflow-y: auto; padding: 24px 32px 60px;
+  max-width: none;
+}
+@media (max-width: 767px) {
+  .peek-panel { width: 100vw; min-width: 0; max-width: none; }
+}
+/* wikihub-9i28: hover/focus "open in side peek" affordance after peekable links.
+   Plain click navigates; this button (or Shift+click / Shift+Enter) peeks. */
+.peek-trigger {
+  display: inline-flex; align-items: center; justify-content: center;
+  vertical-align: middle; width: 0; height: 18px; opacity: 0; overflow: hidden;
+  margin-left: 2px; padding: 0; border: 0; border-radius: var(--radius-sm);
+  background: none; color: var(--text-muted); cursor: pointer;
+  transition: width .12s ease, opacity .12s ease;
+}
+a:focus-visible + .peek-trigger, .peek-trigger:focus-visible { width: 16px; opacity: 1; }
+.peek-trigger:focus-visible { color: var(--accent); }
+@media (hover: hover) {
+  a:hover + .peek-trigger, .peek-trigger:hover { width: 16px; opacity: 1; }
+  .peek-trigger:hover { color: var(--accent); }
+}
+.peek-trigger:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .peek-trigger, .peek-overlay, .peek-panel { transition: none; }
 }
 
 .breadcrumb {
@@ -337,52 +417,7 @@
 #link-graph { width: 100%; aspect-ratio: 1 / 1; min-height: 200px; }
 #link-graph svg { width: 100%; height: 100%; }
 
-.article [id] { scroll-margin-top: 72px; }
-
-.article { max-width: 720px; }
-.article h1 {
-  font-size: 2.25rem; font-weight: 700; letter-spacing: -0.03em;
-  margin-bottom: 8px; line-height: 1.2;
-}
-.article .page-meta {
-  font-size: 0.8125rem; color: var(--text-muted); margin-bottom: 24px;
-}
-.article h2 {
-  font-size: 1.375rem; font-weight: 700; letter-spacing: -0.01em;
-  margin-top: 40px; margin-bottom: 16px;
-  padding-bottom: 8px; border-bottom: 1px solid var(--border-default);
-}
-.article h3 { font-size: 1.125rem; font-weight: 600; margin-top: 28px; margin-bottom: 10px; }
-.article p { color: var(--text-secondary); line-height: 1.75; margin-bottom: 18px; font-size: 0.9375rem; }
-.article ul, .article ol { color: var(--text-secondary); padding-left: 24px; margin-bottom: 18px; line-height: 1.75; font-size: 0.9375rem; }
-.article li { margin-bottom: 6px; }
-.article blockquote {
-  border-left: 3px solid var(--border-accent); padding: 4px 16px;
-  color: var(--text-tertiary); margin-bottom: 18px; font-style: italic;
-}
-.article code {
-  font-family: var(--font-mono); font-size: 0.8125rem;
-  background: var(--bg-elevated); padding: 2px 7px; border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-}
-.article pre {
-  background: var(--bg-surface); border: 1px solid var(--border-default);
-  border-radius: var(--radius-md); padding: 18px; margin-bottom: 20px;
-  overflow-x: auto;
-}
-.article pre code { background: none; border: none; padding: 0; font-size: 0.8125rem; line-height: 1.65; }
-.article img { max-width: 100%; border-radius: var(--radius-sm); margin-bottom: 18px; }
-.article table { width: 100%; border-collapse: collapse; margin-bottom: 18px; font-size: 0.875rem; overflow-x: auto; display: block; }
-.article th, .article td { padding: 10px 14px; border: 1px solid var(--border-default); text-align: left; }
-.article th { background: var(--bg-surface); color: var(--text-secondary); font-weight: 600; }
-.article td { color: var(--text-secondary); }
-.article hr { border: none; border-top: 1px solid var(--border-default); margin: 36px 0; }
-.article .wikilink { color: var(--color-wikilink); text-decoration: none; }
-.article .wikilink:hover { text-decoration: underline; }
-.article .wikilink-broken { color: var(--color-wikilink-broken); text-decoration: none; border-bottom: 1px dashed var(--color-wikilink-broken); }
-.article .external-link::after { content: ' ↗'; font-size: 0.7em; opacity: 0.7; }
-.article .external-link { color: var(--color-external); }
-.article strong { color: var(--text-primary); }
+{% include "_article_styles.css.html" %}
 
 .hamburger {
   display: inline-flex; align-items: center; justify-content: center;
@@ -402,6 +437,21 @@
 
 .page-actions {
   display: flex; align-items: center; gap: 8px; margin-bottom: 20px; flex-wrap: wrap;
+}
+/* On mobile: don't wrap the action toolbar — let it scroll horizontally so the
+   article body is reachable in two thumb taps instead of past a 4-row toolbar. */
+@media (max-width: 640px) {
+  .page-actions {
+    flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .page-actions::-webkit-scrollbar { display: none; }
+  .page-actions > * { flex-shrink: 0; }
+  .actions-spacer { display: none; }
+  /* Article horizontal-scrolls cleanly inside its frame instead of breaking layout */
+  .article pre, .article table { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .article img, .article video { max-width: 100%; height: auto; }
 }
 .action-btn {
   display: inline-flex; align-items: center; gap: 6px;
@@ -444,13 +494,6 @@
 }
 .download-option:hover { background: var(--accent-subtle); color: var(--text-primary); text-decoration: none; }
 .actions-spacer { flex: 1; }
-.private-band-warning {
-  margin-bottom: 20px; padding: 12px 14px;
-  border: 1px solid rgba(212, 160, 74, 0.2);
-  background: rgba(212, 160, 74, 0.08);
-  border-radius: var(--radius-md); color: var(--text-secondary);
-  font-size: 0.8125rem; line-height: 1.5;
-}
 /* --- Curator panel --- */
 .curator-toggle {
   position: fixed; bottom: 24px; right: 24px; z-index: 100;
@@ -578,72 +621,87 @@
   0%, 80%, 100% { opacity: 0.3; transform: scale(0.8); }
   40% { opacity: 1; transform: scale(1); }
 }
+
+/* QR code popover (wikihub-x622) — obsidian+amber, borders not shadows */
+.qr-overlay {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(0,0,0,0.5); display: none;
+  align-items: flex-start; justify-content: center; padding-top: 15vh;
+}
+.qr-overlay.open { display: flex; }
+.qr-modal {
+  background: var(--bg-surface); border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-lg); width: 100%; max-width: 320px;
+  padding: 24px; text-align: center;
+}
+.qr-modal h3 {
+  margin: 0 0 16px; font-size: 1rem; color: var(--text-primary);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.qr-close {
+  width: 28px; height: 28px; border: none; background: transparent;
+  color: var(--text-muted); cursor: pointer; border-radius: var(--radius-sm);
+  font-size: 1.25rem; line-height: 1; display: flex; align-items: center; justify-content: center;
+}
+.qr-close:hover { color: var(--text-secondary); background: var(--accent-subtle); }
+.qr-canvas-wrap {
+  display: inline-block; padding: 12px; background: #fff;
+  border: 1px solid var(--border-emphasis); border-radius: var(--radius-md);
+  margin-bottom: 16px; line-height: 0;
+}
+.qr-canvas-wrap svg { display: block; width: 200px; height: 200px; }
+.qr-url-row {
+  display: flex; align-items: center; gap: 0;
+  border: 1px solid var(--border-emphasis); border-radius: var(--radius-sm);
+  background: var(--control-bg); overflow: hidden;
+}
+.qr-url-row input {
+  flex: 1; padding: 8px 10px; font-family: var(--font-mono); font-size: 0.6875rem;
+  color: var(--text-primary); background: transparent; border: none; outline: none; min-width: 0;
+}
+.qr-copy-btn {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 0 12px; height: 36px; border: none; border-left: 1px solid var(--border-emphasis);
+  background: transparent; color: var(--text-secondary); cursor: pointer;
+  font-size: 0.75rem; font-family: var(--font-body); white-space: nowrap; flex-shrink: 0;
+}
+.qr-copy-btn:hover { color: var(--accent); background: var(--accent-subtle); }
+{% include "_sidebar_tree_styles.css.html" %}
 {% endblock %}
 
 {% block body %}
-{% macro render_sidebar(items, level=0) %}
-  {% for item in items %}
-    {% if item.kind == 'folder' %}
-    <div class="sidebar-folder {{ 'open' if item.active else '' }}" data-folder-path="{{ item.path }}" data-name="{{ item.name }}" data-kind="folder" data-updated="{{ item.updated_at or '' }}" data-level="{{ level }}">
-      <div class="sidebar-folder-row">
-        <button type="button" class="sidebar-folder-toggle">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
-        </button>
-        <a href="{{ item.url }}" class="sidebar-item {{ 'active' if item.active else '' }}" style="padding-left: {{ 12 + (level * 16) }}px;">
-          <span class="sidebar-icon">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
-          </span>
-          {{ item.name }}
-        </a>
-      </div>
-      <div class="sidebar-children">
-        {{ render_sidebar(item.children, level + 1) }}
-      </div>
-    </div>
-    {% else %}
-    <a href="{{ item.url }}" class="sidebar-item {{ 'active' if item.active else '' }}" data-name="{{ item.name }}" data-kind="page" data-updated="{{ item.updated_at or '' }}" data-path="{{ item.path }}" data-level="{{ level }}" style="padding-left: {{ 28 + (level * 16) }}px;">
-      <span class="sidebar-icon">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-      </span>
-      {{ item.name }}
-      {% if item.visibility is defined and item.visibility == 'private' %}
-      <span class="sidebar-vis" title="Private"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
-      {% elif item.visibility is defined and item.visibility == 'unlisted' %}
-      <span class="sidebar-vis" title="Unlisted"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
-      {% endif %}
-    </a>
-    {% endif %}
-  {% endfor %}
-{% endmacro %}
+{% from "_sidebar_tree.html" import render_sidebar, sidebar_home_row, sidebar_sort_buttons, sidebar_edit_link %}
+{% set sidebar_custom = (sidebar_items or []) | selectattr("order", "defined") | list | length > 0 %}
 <div class="reader-layout">
   <aside class="sidebar thin-scroll" id="sidebar">
     <div class="sidebar-section">
       <div class="sidebar-header">
         {% if wiki.slug == owner.username %}
-        <a href="/@{{ owner.username }}" class="sidebar-heading" style="text-decoration:none;display:block;">{{ owner.display_name or owner.username }}</a>
+        <a href="/@{{ owner.username }}" class="sidebar-heading" title="Wiki home" style="text-decoration:none;display:block;">{{ owner.display_name or owner.username }}</a>
         {% else %}
-        <a href="/@{{ owner.username }}/{{ wiki.slug }}" class="sidebar-heading" style="text-decoration:none;display:block;">{{ wiki.title or wiki.slug }}</a>
+        <a href="/@{{ owner.username }}/{{ wiki.slug }}" class="sidebar-heading" title="Wiki home" style="text-decoration:none;display:block;">{{ wiki.title or wiki.slug }}</a>
         {% endif %}
         <button type="button" class="sidebar-collapse-btn" id="left-sidebar-collapse" onclick="setDesktopPanelCollapsed('left', true)" aria-label="Hide navigation" title="Hide navigation">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
         </button>
       </div>
-      <div class="sidebar-sort" style="padding:0 12px 4px;display:flex;gap:2px;">
-        <button class="sidebar-sort-btn active" data-sort="alpha" title="A → Z">A↓</button>
-        <button class="sidebar-sort-btn" data-sort="alpha-desc" title="Z → A">Z↓</button>
-        <button class="sidebar-sort-btn" data-sort="recent" title="Recently updated">
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-        </button>
-      </div>
+      {{ sidebar_sort_buttons(sidebar_custom) }}
+      {{ sidebar_home_row(owner, wiki, page.path in ('index.md', 'README.md')) }}
       <div id="sidebar-tree">
       {% if sidebar_items %}
       {{ render_sidebar(sidebar_items) }}
+      {% elif sidebar_items is not none %}
+      <div class="sidebar-empty" style="padding:8px 12px;color:var(--text-muted);font-size:0.8125rem;">No listed pages visible to you.</div>
       {% else %}
       <div id="async-sidebar" data-url="/@{{ owner.username }}/{{ wiki.slug }}/sidebar.json" data-current="{{ page.path }}">
         <div style="padding:8px 12px;color:var(--text-muted);font-size:0.8125rem;">Loading...</div>
       </div>
       {% endif %}
       </div>
+      <a href="/@{{ owner.username }}/{{ wiki.slug }}/activity" class="sidebar-item" style="margin-top:8px;">
+        <span class="sidebar-icon" style="font-family:var(--font-mono);font-size:0.75rem;">+</span>
+        Activity
+      </a>
       {% if current_user.is_authenticated and current_user.id == wiki.owner_id %}
       <a href="/@{{ owner.username }}/{{ wiki.slug }}/new" class="sidebar-item" style="color:var(--accent);margin-top:8px;">
         <span class="sidebar-icon" style="color:var(--accent);">
@@ -657,6 +715,7 @@
         </span>
         New folder
       </a>
+      {{ sidebar_edit_link(owner, wiki) }}
       {% endif %}
     </div>
     {% if recently_updated %}
@@ -749,19 +808,44 @@
       </button>
       {% endif %}
 
+      {% if reader_assistant_enabled %}
+      <button type="button" class="action-btn" data-ra-open aria-controls="reader-assistant" aria-expanded="false" title="Ask this wiki — answers cite pages you can read">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V13"/><path d="M12 16h.01"/></svg>
+        Ask
+      </button>
+      {% endif %}
+
       <a href="/@{{ owner.username }}/{{ wiki.slug }}/{{ page.path | page_url }}/history" class="action-btn-mini" title="Page history">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
       </a>
+
+      {% if not data_table %}
+      <a href="/@{{ owner.username }}/{{ wiki.slug }}/-/suggest/{{ page.path | page_url }}" class="action-btn" title="Suggest edit">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        Suggest
+      </a>
+      {% endif %}
 
       <div class="download-menu" id="download-menu">
         <button class="action-btn-mini" title="Download / Clone" onclick="event.stopPropagation(); this.parentElement.classList.toggle('open')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         </button>
         <div class="download-dropdown">
+          {% if data_table %}
+          <a href="{{ request.path }}?raw=1" class="download-option" download>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h18v18H3z"/><path d="M3 9h18M9 3v18"/></svg>
+            Download this table
+          </a>
+          {% else %}
           <a href="/@{{ owner.username }}/{{ wiki.slug }}/{{ page.path|page_url }}.md" class="download-option" download>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
             Download this page (.md)
           </a>
+          {% endif %}
+          <button type="button" class="download-option" id="qr-trigger" aria-label="Show QR code for this page" onclick="openQrModal()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3"/><path d="M21 14v.01"/><path d="M14 21h.01"/><path d="M21 21v-3a1 1 0 0 0-1-1h-2"/></svg>
+            QR code (open on phone)
+          </button>
           <a href="/@{{ owner.username }}/{{ wiki.slug }}.zip" class="download-option">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             Download entire wiki (.zip)
@@ -786,11 +870,20 @@
         </div>
       </div>
 
-      {% if current_user.is_authenticated and current_user.id == wiki.owner_id %}
+      {% if current_user.is_authenticated and current_user.id == wiki.owner_id and pending_proposals_count is defined and pending_proposals_count %}
+      <a href="/@{{ owner.username }}/{{ wiki.slug }}/-/proposals" class="action-btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        Review <span class="count">{{ pending_proposals_count }}</span>
+      </a>
+      {% endif %}
+      {% if not data_table and (user_can_edit or (current_user.is_authenticated and current_user.id == wiki.owner_id)) %}
       <a href="/@{{ owner.username }}/{{ wiki.slug }}/{{ page.path | page_url }}/edit" class="action-btn">
+{#- merge-keep HEAD's user_can_edit gate (wikihub-euw3.1) + origin's page_url filter -#}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
         Edit
       </a>
+      {% endif %}
+      {% if current_user.is_authenticated and current_user.id == wiki.owner_id %}
       <a href="/@{{ owner.username }}/{{ wiki.slug }}/new-folder{% if '/' in page.path %}?parent={{ page.path.rsplit('/', 1)[0] | urlencode }}{% endif %}" class="action-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/><path d="M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
         New folder
@@ -838,11 +931,6 @@
       {% endif %}
     </div>
 
-    {% if private_band_warning %}
-    <div class="private-band-warning">
-      This page has sections visible only to editors; not a security boundary. Don’t use private bands for real secrets.
-    </div>
-    {% endif %}
 
     {% if management_items is defined and management_items is not none %}
     <div id="manage-panel" style="display:none;margin-bottom:24px;">
@@ -860,7 +948,7 @@
           </a>
           <span class="vis-pill {{ item.visibility }}" style="font-size:0.7rem;padding:2px 6px;">{{ item.visibility | replace('mixed', 'Mixed') | replace('public-view', 'Public View') | replace('public-edit', 'Public Edit') | replace('unlisted-view', 'Unlisted') | replace('unlisted-edit', 'Unlisted Edit') | replace('public', 'Public View') | replace('private', 'Private') | replace('unlisted', 'Unlisted') }}</span>
           <span style="font-size:0.7rem;color:var(--text-muted);font-family:var(--font-mono);">{{ item.updated_at.strftime('%Y-%m-%d') if item.updated_at else '' }}</span>
-          <button style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:none;background:transparent;color:var(--text-muted);cursor:pointer;border-radius:var(--radius-sm);" title="Delete" onclick="deleteMgmtItem('{{ item.path }}{{ '/' if item.kind == 'folder' else '' }}', '{{ item.name }}', '{{ item.kind }}')">
+          <button style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:none;background:transparent;color:var(--text-muted);cursor:pointer;border-radius:var(--radius-sm);" title="Delete" class="mgmt-delete" data-path="{{ item.path }}{{ '/' if item.kind == 'folder' else '' }}" data-name="{{ item.name }}" data-kind="{{ item.kind }}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
           </button>
         </div>
@@ -894,8 +982,8 @@
     <nav class="toc-block inline-toc">
       <div class="toc-title">Contents</div>
       <ol class="toc-list">
-        {% for level, id, text in toc %}
-        <li class="toc-item toc-level-{{ level }}"><a href="#{{ id }}">{{ text }}</a></li>
+        {% for level, id, text, is_private in toc %}
+        <li class="toc-item toc-level-{{ level }}"><a href="#{{ id }}">{{ text }}{% if is_private %} <span class="toc-private" title="Private section, only you can see this" aria-label="private"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>{% endif %}</a></li>
         {% endfor %}
       </ol>
     </nav>
@@ -904,6 +992,7 @@
     <article class="article">
       {{ rendered_html | safe }}
     </article>
+    {% if page and page.id %}{% include "_annotations.html" %}{% endif %}
 
     {% if backlinks %}
     <nav class="backlinks-block inline-backlinks">
@@ -935,8 +1024,8 @@
       <nav class="toc-block">
         <div class="toc-title">Contents</div>
         <ol class="toc-list">
-          {% for level, id, text in toc %}
-          <li class="toc-item toc-level-{{ level }}"><a href="#{{ id }}">{{ text }}</a></li>
+          {% for level, id, text, is_private in toc %}
+          <li class="toc-item toc-level-{{ level }}"><a href="#{{ id }}">{{ text }}{% if is_private %} <span class="toc-private" title="Private section, only you can see this" aria-label="private"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>{% endif %}</a></li>
           {% endfor %}
         </ol>
       </nav>
@@ -987,6 +1076,7 @@
   {% endif %}
 </div>
 
+{% if curator_enabled and current_user.is_authenticated %}
 <!-- Curator AI sidebar -->
 <button class="curator-toggle" onclick="toggleCurator()" title="Open Curator" aria-label="Open Curator">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
@@ -999,6 +1089,7 @@
   <div class="curator-messages" id="curator-messages">
     <div class="curator-message assistant">
       I'm the Curator. I can help you navigate, organize, and curate this wiki. What would you like to do?
+      <p style="margin-top:8px;color:var(--text-tertiary);font-size:0.8125rem;">If I need credentials, connect Claude or add an API key in <a href="/settings" style="color:var(--accent);">Settings</a>.</p>
     </div>
   </div>
   <div class="curator-input-area">
@@ -1007,10 +1098,80 @@
   </div>
 </div>
 <div class="curator-overlay" id="curator-overlay" onclick="toggleCurator()"></div>
+{% endif %}
+
+{% if reader_assistant_enabled %}{% include "_reader_assistant.html" %}{% endif %}
 
 {% endblock %}
 
 {% block scripts %}
+{# QR code popover for this page (wikihub-x622) #}
+<div class="qr-overlay" id="qr-overlay" onclick="if(event.target===this)closeQrModal()">
+  <div class="qr-modal" role="dialog" aria-modal="true" aria-label="QR code for this page">
+    <h3>
+      <span>Scan to open</span>
+      <button type="button" class="qr-close" onclick="closeQrModal()" aria-label="Close QR code">&times;</button>
+    </h3>
+    <div class="qr-canvas-wrap" id="qr-canvas-wrap"></div>
+    <div class="qr-url-row">
+      <input type="text" id="qr-url-input" readonly onclick="this.select()">
+      <button type="button" class="qr-copy-btn" id="qr-copy-btn" onclick="copyQrLink()">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        Copy link
+      </button>
+    </div>
+  </div>
+</div>
+<script src="{{ url_for('static', filename='js/qrcode-generator-1.4.4.js') }}"></script>
+<script>
+// QR popover logic (wikihub-x622). Generates the QR client-side from the page's
+// canonical URL (falls back to the current location), renders as SVG.
+function qrPageUrl() {
+  var canonical = document.querySelector('link[rel="canonical"]');
+  if (canonical && canonical.href) return canonical.href;
+  return window.location.href;
+}
+function openQrModal() {
+  var menu = document.getElementById('download-menu');
+  if (menu) menu.classList.remove('open');
+  var url = qrPageUrl();
+  var input = document.getElementById('qr-url-input');
+  if (input) input.value = url;
+  var wrap = document.getElementById('qr-canvas-wrap');
+  if (wrap && typeof qrcode === 'function') {
+    try {
+      if (qrcode.stringToBytesFuncs && qrcode.stringToBytesFuncs['UTF-8']) {
+        qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
+      }
+      var qr = qrcode(0, 'M'); // type 0 = auto-size, error correction level M
+      qr.addData(url);
+      qr.make();
+      wrap.innerHTML = qr.createSvgTag({ scalable: true, margin: 0 });
+    } catch (err) {
+      wrap.innerHTML = '<div style="color:#0f0e0c;font-size:0.75rem;padding:8px;">QR unavailable</div>';
+    }
+  }
+  var overlay = document.getElementById('qr-overlay');
+  if (overlay) overlay.classList.add('open');
+}
+function closeQrModal() {
+  var overlay = document.getElementById('qr-overlay');
+  if (overlay) overlay.classList.remove('open');
+}
+function copyQrLink() {
+  var input = document.getElementById('qr-url-input');
+  var btn = document.getElementById('qr-copy-btn');
+  if (!input) return;
+  navigator.clipboard.writeText(input.value).then(function() {
+    if (!btn) return;
+    var original = btn.innerHTML;
+    btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--color-success)" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> Copied';
+    setTimeout(function() { btn.innerHTML = original; }, 1500);
+  });
+}
+document.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeQrModal(); });
+</script>
+<script src="{{ url_for('static', filename='js/sidebar-sort.js') }}"></script>
 <script>
 const sidebarStorageScope = '{{ owner.username }}/{{ wiki.slug }}';
 const folderStorageKey = 'wikihub-sidebar-folders:' + sidebarStorageScope;
@@ -1123,98 +1284,17 @@ document.addEventListener('click', function(e) {
   if (folder) toggleFolder(folder.dataset.folderPath);
 });
 
-// --- Sidebar sort ---
-const sortStorageKey = 'wikihub-sidebar-sort';
-
-function getSidebarSort() {
-  return localStorage.getItem(sortStorageKey) || 'alpha';
-}
-
-function sortSidebarChildren(container, mode) {
-  // Get direct children that are sortable (folders + page links)
-  var items = [];
-  Array.from(container.children).forEach(function(el) {
-    if (el.classList.contains('sidebar-folder') || (el.tagName === 'A' && el.classList.contains('sidebar-item'))) {
-      items.push(el);
-    }
-  });
-  if (items.length < 2) return;
-
-  items.sort(function(a, b) {
-    var aKind = a.dataset.kind || (a.classList.contains('sidebar-folder') ? 'folder' : 'page');
-    var bKind = b.dataset.kind || (b.classList.contains('sidebar-folder') ? 'folder' : 'page');
-    var aName = (a.dataset.name || '').toLowerCase();
-    var bName = (b.dataset.name || '').toLowerCase();
-    var aUpdated = a.dataset.updated || '';
-    var bUpdated = b.dataset.updated || '';
-    var aPath = a.dataset.path || a.dataset.folderPath || '';
-    var bPath = b.dataset.path || b.dataset.folderPath || '';
-
-    // Folders always first
-    if (aKind !== bKind) return aKind === 'folder' ? -1 : 1;
-
-    if (mode === 'alpha') {
-      return aName < bName ? -1 : aName > bName ? 1 : (aPath < bPath ? -1 : aPath > bPath ? 1 : 0);
-    } else if (mode === 'alpha-desc') {
-      return aName > bName ? -1 : aName < bName ? 1 : (aPath > bPath ? -1 : aPath < bPath ? 1 : 0);
-    } else if (mode === 'recent') {
-      // Most recently updated first; items without updated_at go last
-      if (!aUpdated && !bUpdated) return aName < bName ? -1 : aName > bName ? 1 : 0;
-      if (!aUpdated) return 1;
-      if (!bUpdated) return -1;
-      return aUpdated > bUpdated ? -1 : aUpdated < bUpdated ? 1 : 0;
-    }
-    return 0;
-  });
-
-  // Re-insert in sorted order
-  items.forEach(function(el) { container.appendChild(el); });
-
-  // Recurse into folder children
-  container.querySelectorAll(':scope > .sidebar-folder > .sidebar-children').forEach(function(sub) {
-    sortSidebarChildren(sub, mode);
-  });
-}
-
-function applySidebarSort(mode) {
-  localStorage.setItem(sortStorageKey, mode);
-  // Update active button state
-  document.querySelectorAll('.sidebar-sort-btn').forEach(function(btn) {
-    btn.classList.toggle('active', btn.dataset.sort === mode);
-  });
-  // Sort the tree container
-  var tree = document.getElementById('sidebar-tree');
-  if (tree) sortSidebarChildren(tree, mode);
-}
-
-// Initialize sort buttons
-document.querySelectorAll('.sidebar-sort-btn').forEach(function(btn) {
-  btn.addEventListener('click', function() {
-    applySidebarSort(btn.dataset.sort);
-  });
+// --- Sidebar sort (shared: app/static/js/sidebar-sort.js) ---
+const sidebarSort = window.WikihubSidebar.init({
+  scope: sidebarStorageScope,
+  // Rendered by sidebar_sort_buttons(); block-scoped Jinja vars don't reach here.
+  custom: !!(document.querySelector('#sidebar .sidebar-sort') && document.querySelector('#sidebar .sidebar-sort').dataset.custom === '1'),
+  container: document.querySelector('#sidebar .sidebar-sort'),
+  buttons: Array.from(document.querySelectorAll('#sidebar .sidebar-sort-btn')),
+  tree: function() { return document.getElementById('sidebar-tree'); },
 });
-
-// Apply saved sort on load (after sidebar rendered)
-(function() {
-  var saved = getSidebarSort();
-  if (saved !== 'alpha') {
-    // Wait for async sidebar if needed
-    var asyncEl = document.getElementById('async-sidebar');
-    if (asyncEl) {
-      var observer = new MutationObserver(function() {
-        observer.disconnect();
-        applySidebarSort(saved);
-      });
-      observer.observe(asyncEl, { childList: true });
-    } else {
-      applySidebarSort(saved);
-    }
-  }
-  // Mark initial active button
-  document.querySelectorAll('.sidebar-sort-btn').forEach(function(btn) {
-    btn.classList.toggle('active', btn.dataset.sort === saved);
-  });
-})();
+// Async sidebars restore after their rows arrive (see renderer below).
+if (!document.getElementById('async-sidebar')) sidebarSort.restore();
 
 function setButtonLoading(btn, text) {
   btn.classList.add('btn-loading');
@@ -1352,10 +1432,15 @@ async function mgmtBulkDel() {
   var r = await fetch('/api/v1/wikis/{{ owner.username }}/{{ wiki.slug }}/bulk-delete', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:paths})});
   if (r.ok) location.reload(); else { btn.classList.remove('btn-loading'); btn.textContent = 'Delete'; alert('Failed'); }
 }
-async function deleteMgmtItem(path, name, kind) {
+// wikihub-l1w4: values come from data-* attributes (never interpolated into
+// inline JS), so a page/folder name containing quotes cannot break out.
+document.addEventListener('click', function(event) {
+  var btn = event.target.closest && event.target.closest('.mgmt-delete');
+  if (btn) deleteMgmtItem(btn.dataset.path, btn.dataset.name, btn.dataset.kind, btn);
+});
+async function deleteMgmtItem(path, name, kind, btn) {
   var label = kind === 'folder' ? 'folder "' + name + '" and all contents' : '"' + name + '"';
   if (!confirm('Delete ' + label + '? This cannot be undone.')) return;
-  var btn = event.currentTarget;
   btn.disabled = true;
   btn.style.opacity = '0.5';
   var r = await fetch('/api/v1/wikis/{{ owner.username }}/{{ wiki.slug }}/bulk-delete', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:[path]})});
@@ -1374,42 +1459,25 @@ hydrateDesktopPanels();
 window.addEventListener('resize', hydrateDesktopPanels);
 applyFolderState();
 
-// async sidebar for large wikis — data from our own API, safe to render
+// async sidebar for large wikis — data from our own API, safe to render.
+// Rows come from WikihubSidebar.renderItem (same markup as the macro).
 (function() {
   var el = document.getElementById('async-sidebar');
   if (!el) return;
   var url = el.dataset.url;
   var currentPath = el.dataset.current;
 
-  function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
-
-  function renderItem(item, level) {
-    if (item.kind === 'folder') {
-      var isActive = item.active ? ' open' : '';
-      var upd = item.updated_at ? esc(item.updated_at) : '';
-      var h = '<div class="sidebar-folder' + isActive + '" data-folder-path="' + esc(item.path) + '" data-name="' + esc(item.name) + '" data-kind="folder" data-updated="' + upd + '" data-level="' + level + '">';
-      h += '<div class="sidebar-folder-row">';
-      h += '<button type="button" class="sidebar-folder-toggle">';
-      h += '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>';
-      h += '</button>';
-      h += '<a href="' + esc(item.url) + '" class="sidebar-item' + (item.active ? ' active' : '') + '" style="padding-left:' + (12 + (level * 16)) + 'px;">';
-      h += '<span class="sidebar-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></span>';
-      h += esc(item.name) + '</a></div>';
-      h += '<div class="sidebar-children">' + (item.children || []).map(function(c) { return renderItem(c, level + 1); }).join('') + '</div>';
-      h += '</div>';
-      return h;
-    } else {
-      var cls = item.path === currentPath ? ' active' : '';
-      var upd = item.updated_at ? esc(item.updated_at) : '';
-      return '<a href="' + esc(item.url) + '" class="sidebar-item' + cls + '" data-name="' + esc(item.name) + '" data-kind="page" data-updated="' + upd + '" data-path="' + esc(item.path) + '" data-level="' + level + '" style="padding-left:' + (28 + (level * 16)) + 'px;"><span class="sidebar-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>' + esc(item.name) + '</a>';
-    }
-  }
-
   fetch(url)
     .then(function(r) { return r.json(); })
     .then(function(items) {
       el.textContent = '';
-      el.insertAdjacentHTML('beforeend', items.map(function(item) { return renderItem(item, 0); }).join(''));
+      if (!Array.isArray(items) || items.length === 0) {
+        el.insertAdjacentHTML('beforeend', '<div class="sidebar-empty" style="padding:8px 12px;color:var(--text-muted);font-size:0.8125rem;">No listed pages visible to you.</div>');
+        return;
+      }
+      el.insertAdjacentHTML('beforeend', items.map(function(item) { return window.WikihubSidebar.renderItem(item, 0, currentPath); }).join(''));
+      sidebarSort.setCustom(window.WikihubSidebar.isCustomTree(items), document);
+      sidebarSort.restore();
       applyFolderState();
     })
     .catch(function() {
@@ -1546,7 +1614,7 @@ async function sendCuratorMessage() {
 
         if (data.type === 'text') {
           fullText += data.content;
-          msgDiv.innerHTML = curatorRenderMarkdown(fullText);
+          msgDiv.replaceChildren(curatorRenderMarkdown(fullText));
           const msgs = document.getElementById('curator-messages');
           msgs.scrollTop = msgs.scrollHeight;
         } else if (data.type === 'tool_use' && data.input && Object.keys(data.input).length > 0) {
@@ -1588,7 +1656,7 @@ function curatorAppendMessage(role, content) {
     if (role === 'user') {
       div.textContent = content;
     } else {
-      div.innerHTML = curatorRenderMarkdown(content);
+      curatorRenderMarkdown(content, div);
     }
   }
   messages.appendChild(div);
@@ -1602,16 +1670,57 @@ function curatorEscape(s) {
   return d.innerHTML;
 }
 
-function curatorRenderMarkdown(text) {
-  return text
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" style="color:var(--accent)">$1</a>')
-    .replace(/\n\n/g, '</p><p>')
-    .replace(/\n/g, '<br>')
-    .replace(/^/, '<p>').replace(/$/, '</p>')
-    .replace(/<p><\/p>/g, '');
+// wikihub-l1w4: Curator output is influenced by page content, so it is built
+// as DOM nodes (text via textContent) — never assigned as an HTML string — and
+// links only keep http(s) or same-site relative URLs.
+function curatorSafeHref(url) {
+  var raw = String(url || '').trim();
+  if (/^(https?:)?\/\//i.test(raw) || /^[\/#?.]/.test(raw)) {
+    try {
+      var parsed = new URL(raw, window.location.href);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+    } catch (e) {}
+  }
+  return null;
+}
+
+function curatorAppendInline(parent, text) {
+  var re = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  var last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    if (m[1] !== undefined) {
+      var strong = document.createElement('strong'); strong.textContent = m[1]; parent.appendChild(strong);
+    } else if (m[2] !== undefined) {
+      var code = document.createElement('code'); code.textContent = m[2]; parent.appendChild(code);
+    } else {
+      var href = curatorSafeHref(m[4]);
+      if (href) {
+        var a = document.createElement('a');
+        a.href = href; a.textContent = m[3]; a.style.color = 'var(--accent)';
+        if (/^https?:/i.test(m[4]) && new URL(href).origin !== window.location.origin) a.rel = 'noopener noreferrer';
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(m[0]));
+      }
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function curatorRenderMarkdown(text, container) {
+  var target = container || document.createDocumentFragment();
+  String(text).split(/\n\n/).forEach(function(block) {
+    if (!block) return;
+    var p = document.createElement('p');
+    block.split('\n').forEach(function(line, i) {
+      if (i) p.appendChild(document.createElement('br'));
+      curatorAppendInline(p, line);
+    });
+    target.appendChild(p);
+  });
+  return target;
 }
 
 // Auto-resize textarea + Enter to send
@@ -1740,7 +1849,7 @@ document.addEventListener('DOMContentLoaded', function() {
 {{ {
   "@context": "https://schema.org",
   "@type": "Article",
-  "headline": page.title or page.path,
+  "headline": display_title,
   "author": {"@type": "Person", "name": json_ld_author},
   "datePublished": (page.created_at.isoformat() if page.created_at else wiki.created_at.isoformat()),
   "dateModified": (page.updated_at.isoformat() if page.updated_at else wiki.updated_at.isoformat()),
@@ -1773,7 +1882,7 @@ document.addEventListener('DOMContentLoaded', function() {
           <a href="/@{{ username }}">@{{ username }}</a>
           <span class="role-badge role-{{ role }}">{{ role }}</span>
         </span>
-        <button class="revoke-btn" onclick="revokeShare('{{ username }}')">revoke</button>
+        <button class="revoke-btn" data-revoke-user="{{ username }}">revoke</button>
       </li>
       {% endfor %}
     </ul>
@@ -1797,7 +1906,7 @@ function submitShare() {
   status.style.color = 'var(--text-muted)';
   status.textContent = 'Sharing...';
   // Detect email vs username
-  var body = {pattern: '{{ page.path }}', role: role};
+  var body = {pattern: {{ page.path|tojson }}, role: role};
   if (input.includes('@') && input.includes('.')) {
     body.email = input;
   } else {
@@ -1826,7 +1935,20 @@ function submitShare() {
       if (empty) empty.remove();
       var li = document.createElement('li');
       li.setAttribute('data-user', grantedUser);
-      li.innerHTML = '<span class="grant-info"><a href="/@' + grantedUser + '">@' + grantedUser + '</a> <span class="role-badge role-' + role + '">' + role + '</span></span><button class="revoke-btn" onclick="revokeShare(\'' + grantedUser + '\')">revoke</button>';
+      var info = document.createElement('span');
+      info.className = 'grant-info';
+      var userLink = document.createElement('a');
+      userLink.href = '/@' + encodeURIComponent(grantedUser);
+      userLink.textContent = '@' + grantedUser;
+      var badge = document.createElement('span');
+      badge.className = 'role-badge role-' + role;
+      badge.textContent = role;
+      info.append(userLink, ' ', badge);
+      var revokeBtn = document.createElement('button');
+      revokeBtn.className = 'revoke-btn';
+      revokeBtn.dataset.revokeUser = grantedUser;
+      revokeBtn.textContent = 'revoke';
+      li.append(info, revokeBtn);
       document.getElementById('share-grants-list').appendChild(li);
     }
   });
@@ -1857,8 +1979,16 @@ shareInput.addEventListener('input', function() {
         d.users.forEach(function(u, i) {
           var div = document.createElement('div');
           div.className = 'share-suggestion';
-          div.innerHTML = '<span class="sg-user">@' + u.username + '</span>' +
-            (u.display_name ? '<span class="sg-name">' + u.display_name + '</span>' : '');
+          var sgUser = document.createElement('span');
+          sgUser.className = 'sg-user';
+          sgUser.textContent = '@' + u.username;
+          div.appendChild(sgUser);
+          if (u.display_name) {
+            var sgName = document.createElement('span');
+            sgName.className = 'sg-name';
+            sgName.textContent = u.display_name;
+            div.appendChild(sgName);
+          }
           div.addEventListener('click', function() {
             shareInput.value = u.username;
             closeSuggestions();
@@ -1894,14 +2024,18 @@ shareInput.addEventListener('keydown', function(e) {
 shareInput.addEventListener('blur', function() {
   setTimeout(closeSuggestions, 200);
 });
+document.getElementById('share-grants-list').addEventListener('click', function(event) {
+  var btn = event.target.closest('[data-revoke-user]');
+  if (btn) revokeShare(btn.dataset.revokeUser);
+});
 function revokeShare(username) {
   fetch('/api/v1/wikis/{{ owner.username }}/{{ wiki.slug }}/share', {
     method: 'DELETE',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({pattern: '{{ page.path }}', username: username})
+    body: JSON.stringify({pattern: {{ page.path|tojson }}, username: username})
   }).then(function(r) { return r.json(); }).then(function(d) {
     if (d.revoked) {
-      var li = document.querySelector('#share-grants-list li[data-user="' + username + '"]');
+      var li = Array.prototype.find.call(document.querySelectorAll('#share-grants-list li'), function(el) { return el.dataset.user === username; });
       if (li) li.remove();
       if (!document.querySelector('#share-grants-list li')) {
         var list = document.getElementById('share-grants-list');
@@ -1913,4 +2047,118 @@ function revokeShare(username) {
 document.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeShareModal(); });
 </script>
 {% endif %}
+
+<script>window.__wikihubPeek = { base: "/@{{ owner.username }}/{{ wiki.slug }}" };</script>
+<script src="{{ url_for('static', filename='js/sidepeek.js') }}"></script>
+
+{# Live "page updated" indicator (wikihub live-reload). Polls the lightweight
+   ?meta=1 endpoint while the tab is visible; shows a non-modal pill when the
+   page's content_hash changes so a viewer watching a bot-maintained page knows
+   fresh content exists. Polling only — no websockets/SSE. ACL is enforced
+   server-side, so anonymous viewers of unlisted/public pages work too. #}
+<style>
+#page-update-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%) translateY(12px);
+  z-index: 400;
+  display: none;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--bg-elevated, #221f1b);
+  border: 1px solid var(--border-accent, rgba(212, 160, 74, 0.4));
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  color: var(--text-primary, #e8e2d8);
+  opacity: 0;
+  transition: opacity .2s ease, transform .2s ease;
+}
+#page-update-pill.open { display: flex; opacity: 1; transform: translateX(-50%) translateY(0); }
+#page-update-pill button {
+  cursor: pointer;
+  border: none;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font: inherit;
+  font-weight: 600;
+  background: var(--accent, #d4a04a);
+  color: #1a1712;
+}
+#page-update-pill button:hover { background: var(--accent-hover, #e0b35a); }
+#page-update-pill .pill-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent, #d4a04a);
+  flex: none;
+}
+</style>
+<div id="page-update-pill" role="status" aria-live="polite">
+  <span class="pill-dot" aria-hidden="true"></span>
+  <span>Page updated</span>
+  <button type="button" onclick="location.reload()">Reload</button>
+</div>
+<script>
+(function () {
+  var baseHash = {{ (page.content_hash or '') | tojson }};
+  if (!baseHash) return; // nothing to compare against
+
+  var pathSegments = {{ page.path | tojson }}.split('/').map(encodeURIComponent).join('/');
+  var metaUrl = '/api/v1/wikis/' + encodeURIComponent({{ owner.username | tojson }})
+    + '/' + encodeURIComponent({{ wiki.slug | tojson }})
+    + '/pages/' + pathSegments + '?meta=1';
+
+  var pill = document.getElementById('page-update-pill');
+  var stopped = false;              // pill shown or hard-stopped: stop polling
+  var timer = null;
+  var lastInteraction = Date.now();
+  var IDLE_LIMIT_MS = 30 * 60 * 1000; // pause after ~30min of no interaction
+
+  function nextDelay() {
+    // 20–30s with jitter
+    return 20000 + Math.floor(Math.random() * 10000);
+  }
+
+  function schedule() {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(poll, nextDelay());
+  }
+
+  function showPill() {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    pill.classList.add('open');
+  }
+
+  function poll() {
+    if (stopped) return;
+    if (document.hidden) { schedule(); return; }              // pause while hidden
+    if (Date.now() - lastInteraction > IDLE_LIMIT_MS) { schedule(); return; } // pause when idle
+    fetch(metaUrl, { headers: { 'Accept': 'application/json' }, credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data && data.content_hash && data.content_hash !== baseHash) {
+          showPill();
+        } else {
+          schedule();
+        }
+      })
+      .catch(function () { schedule(); }); // network hiccup: never blocks, just retries
+  }
+
+  ['mousemove', 'keydown', 'scroll', 'touchstart'].forEach(function (evt) {
+    window.addEventListener(evt, function () { lastInteraction = Date.now(); }, { passive: true });
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && !stopped) {
+      lastInteraction = Date.now();
+      poll(); // check immediately on returning to the tab
+    }
+  });
+
+  schedule();
+})();
+</script>
 {% endblock %}

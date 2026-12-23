@@ -18,10 +18,11 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 
 import bcrypt
 from app.postgres_git import repo_directory
-from flask import Blueprint, request, Response, abort, current_app
+from flask import Blueprint, request, Response, abort, current_app, g
 
 from app import db
 from app.models import User, ApiKey, UsernameRedirect, utcnow
@@ -36,7 +37,13 @@ def _repo_path(username, slug, public=False):
     safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
     safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
     suffix = "-public" if public else ""
-    return os.path.join(repo_directory(safe_user, safe_slug+suffix), safe_user, f"{safe_slug}{suffix}.git")
+    repo = os.path.join(repo_directory(safe_user, safe_slug+suffix), safe_user, f"{safe_slug}{suffix}.git")
+    # PostgreSQL stores Git objects and refs, never local hook files or credentials.
+    # Rebuild the existing app's validation hooks on restored authoritative repos.
+    if (not public and getattr(g, "wiki_checkout", None) is not None and
+            os.path.isdir(repo) and not os.path.isfile(os.path.join(repo, "hooks", "pre-receive"))):
+        _install_hook(repo, safe_user, safe_slug)
+    return repo
 
 
 def _hash_api_key(key):
@@ -49,8 +56,14 @@ def _check_basic_auth():
     if not auth or not auth.username or not auth.password:
         return None
 
+    from app.auth_utils import security_event
+
     user = User.query.filter_by(username=auth.username).first()
     if not user:
+        security_event("auth.git_basic", "failure", user_id=None, reason="unknown_user")
+        return None
+    if user.suspended_at is not None:
+        security_event("auth.git_basic", "denied", user_id=user.id, reason="suspended")
         return None
 
     # try bcrypt password
@@ -67,6 +80,7 @@ def _check_basic_auth():
     if api_key:
         return user
 
+    security_event("auth.git_basic", "failure", user_id=user.id, reason="bad_credentials")
     return None
 
 
@@ -174,17 +188,39 @@ def _install_hook(repo_path, username, slug):
         hook_dst = os.path.join(hooks_dir, hook_name)
         if os.path.isfile(hook_src):
             shutil.copy2(hook_src, hook_dst)
+            # The hook imports app.acl → app.__init__ → flask. `/usr/bin/env
+            # python3` picks up the system Python with no Flask, so the push
+            # fails with ModuleNotFoundError (wikihub-35gh). Rewrite the
+            # shebang to this interpreter's absolute path so the hook runs
+            # inside the app's venv.
+            try:
+                with open(hook_dst, "r") as _hf:
+                    _content = _hf.read()
+                if _content.startswith("#!/usr/bin/env python3"):
+                    _rest = _content.split("\n", 1)[1] if "\n" in _content else ""
+                    with open(hook_dst, "w") as _hf:
+                        _hf.write(f"#!{sys.executable}\n{_rest}")
+            except OSError:
+                pass
             st = os.stat(hook_dst)
             os.chmod(hook_dst, st.st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
     config_path = os.path.join(hooks_dir, "wikihub.conf")
     base_url = current_app.config.get("BASE_URL", os.environ.get("BASE_URL", "http://localhost:5000"))
-    admin_token = current_app.config.get("ADMIN_TOKEN", os.environ.get("ADMIN_TOKEN", ""))
-    with open(config_path, "w") as f:
+    hook_token = (
+        current_app.config.get("HOOK_TOKEN")
+        or current_app.config.get("ADMIN_TOKEN")
+        or ""
+    )
+    # Owner-only: the file carries the hook callback token.
+    fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write(f"WIKIHUB_USERNAME={username}\n")
         f.write(f"WIKIHUB_SLUG={slug}\n")
         f.write(f"WIKIHUB_BASE_URL={base_url}\n")
-        f.write(f"WIKIHUB_ADMIN_TOKEN={admin_token}\n")
+        # Key name kept for compatibility with the shipped post-receive hook.
+        f.write(f"WIKIHUB_ADMIN_TOKEN={hook_token}\n")
         f.write(f"WIKIHUB_APP_ROOT={os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}\n")
 
 

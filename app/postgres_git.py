@@ -172,7 +172,7 @@ def close():
     checkout = g.pop("wiki_checkout", None)
     if checkout is not None:
         checkout.cleanup()
-    for key in ("wiki_tx", "wiki_original_refs", "wiki_loaded", "wiki_writing"):
+    for key in ("wiki_tx", "wiki_original_refs", "wiki_loaded", "wiki_writing", "wiki_saved_proposal"):
         g.pop(key, None)
 
 
@@ -192,6 +192,14 @@ def repository_transaction(writing=True):
         g.pop("wiki_command", None)
 
 
+def commit_conflict_proposal():
+    """A saved private-band suggestion returns 409, even after its ORM commit."""
+    from app import db
+    db.session.commit()
+    if getattr(g, "wiki_tx", None) is not None:
+        g.wiki_saved_proposal = True
+
+
 def install(app, db):
     @app.before_request
     def begin_checkout():
@@ -207,7 +215,9 @@ def install(app, db):
 
     @app.after_request
     def finish_checkout(response):
-        finish(response.status_code < 400)
+        # Only the explicit proposal outcome may commit a conflict response.
+        saved = response.status_code == 409 and getattr(g, "wiki_saved_proposal", False)
+        finish(response.status_code < 400 or saved)
         return response
 
     @app.teardown_request

@@ -39,7 +39,10 @@ def run():
         writer.rollback()
         assert client.post(paths[0]+'/visibility',json={'visibility':'private'},headers=headers).status_code==200
         assert slow.execute(text("SELECT count(*) FROM pages WHERE path='outside/probe.md' AND visibility='public'")).scalar_one()==before
-        assert app.test_client().get(paths[0]).status_code in (403,404)
+        denied=app.test_client().get(paths[0])
+        assert denied.status_code==401 and denied.get_json()["error"]=="authentication_required"
+        assert b"Synthetic public measurement" not in denied.data
+        assert denied.headers["Cache-Control"]=="no-store"
         assert app.test_client().get(paths[1]).status_code==200
     print(json.dumps({'reads':len(times),'concurrent_clients':4,'repos':2,'median_ms':round(statistics.median(times),2),'p95_ms':round(times[22],2),'max_ms':round(max(times),2),'revocation_seen':True,'other_repo_still_readable':True}))
 

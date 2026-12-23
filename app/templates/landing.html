@@ -2,10 +2,19 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>wikihub — GitHub for LLM wikis · agents see /AGENTS.md</title>
   <meta name="csrf-token" content="{{ csrf_token() }}">
   <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+  <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
+  <!-- PWA / iOS Add-to-Home-Screen polish (mirrors base.html for landing page) -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="wikihub">
+  <meta name="application-name" content="wikihub">
+  <link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='icons/apple-touch-icon-180.png') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='favicon.svg') }}">
   <!-- agent discovery: point AI agents at plain-markdown + LLM index. wikihub-5764 -->
   <link rel="alternate" type="text/markdown" href="/AGENTS.md" title="Agent setup (markdown)">
   <link rel="alternate" type="text/plain" href="/llms.txt" title="LLM index">
@@ -13,8 +22,14 @@
   <meta property="og:description" content="The home for markdown knowledge bases. Bring your files or let your agent build it.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="wikihub">
+  <meta property="og:url" content="{{ og_url }}">
+  <meta property="og:image" content="{{ og_image }}">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="wikihub — GitHub for LLM wikis">
+  <meta name="twitter:description" content="The home for markdown knowledge bases. Bring your files or let your agent build it.">
   <meta name="description" content="The home for markdown knowledge bases. Bring your files or let your agent build it.">
   {% include '_theme.html' %}
+  {% include '_analytics.html' %}
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -60,19 +75,68 @@
       border-bottom: 1px solid var(--border-default);
       padding: 0 16px; height: 56px;
       display: flex; align-items: center; gap: 16px;
+      flex-wrap: nowrap;
     }
     .nav-logo {
       font-family: var(--font-mono); font-weight: 500;
       font-size: 1.0625rem; text-decoration: none; line-height: 1;
+      white-space: nowrap; flex-shrink: 0;
     }
     .nav-logo .bracket { color: var(--text-tertiary); }
     .nav-logo .wordmark { color: var(--text-primary); }
-    .nav-spacer { flex: 1; }
-    .nav-link { color: var(--text-tertiary); font-size: 0.875rem; text-decoration: none; }
+    .nav-spacer { flex: 1; min-width: 0; }
+    .nav-link { color: var(--text-tertiary); font-size: 0.875rem; text-decoration: none; white-space: nowrap; flex-shrink: 0; }
     .nav-link:hover { color: var(--text-primary); text-decoration: none; }
+    /* wikihub-gnat: keep the top bar on one aligned row at phone widths. */
+    @media (max-width: 480px) {
+      .nav { gap: 10px; padding: 0 12px; }
+      .nav-link { font-size: 0.8125rem; }
+      .nav-hide-narrow { display: none; }
+    }
     .nav-agents { color: var(--accent); font-weight: 500; font-family: var(--font-mono); font-size: 0.8125rem; }
     .nav-agents:hover { color: var(--accent-hover); }
-    @media (max-width: 640px) { .nav-hide-mobile { display: none; } }
+    /* wikihub-pz27: hide secondary nav <= 1024px (covers iPad portrait); use hamburger fallback */
+    @media (max-width: 1024px) { .nav-hide-mobile { display: none; } }
+    .nav-menu-toggle {
+      display: none; align-items: center; justify-content: center;
+      min-width: 44px; min-height: 44px; padding: 8px;
+      background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm);
+      color: var(--text-secondary); cursor: pointer;
+    }
+    .nav-menu-toggle:hover, .nav-menu-toggle[aria-expanded="true"] {
+      color: var(--text-primary); border-color: var(--border-default); background: var(--accent-subtle);
+    }
+    @media (max-width: 1024px) { .nav-menu-toggle { display: inline-flex; } }
+    .nav-mobile-menu { position: fixed; inset: 0; z-index: 300; }
+    .nav-mobile-menu[hidden] { display: none; }
+    .nav-mobile-backdrop {
+      position: absolute; inset: 0; background: var(--scrim);
+      opacity: 0; transition: opacity 0.18s ease;
+    }
+    .nav-mobile-menu.open .nav-mobile-backdrop { opacity: 1; }
+    .nav-mobile-panel {
+      position: absolute; top: 0; right: 0; bottom: 0; width: min(320px, 85vw);
+      background: var(--bg-elevated); border-left: 1px solid var(--border-emphasis);
+      padding: 16px 12px; padding-top: calc(16px + env(safe-area-inset-top));
+      display: flex; flex-direction: column; gap: 4px;
+      transform: translateX(100%); transition: transform 0.2s ease;
+      box-shadow: -8px 0 24px rgba(0,0,0,0.25);
+    }
+    .nav-mobile-menu.open .nav-mobile-panel { transform: translateX(0); }
+    .nav-mobile-close {
+      align-self: flex-end; min-width: 44px; min-height: 44px;
+      padding: 10px; margin-bottom: 8px; background: transparent;
+      border: 1px solid var(--border-default); border-radius: var(--radius-sm);
+      color: var(--text-secondary); cursor: pointer;
+    }
+    .nav-mobile-close:hover { color: var(--text-primary); border-color: var(--border-emphasis); }
+    .nav-mobile-item {
+      display: flex; align-items: center; min-height: 44px; padding: 12px 14px;
+      color: var(--text-primary); font-size: 0.9375rem; text-decoration: none;
+      border-radius: var(--radius-sm);
+    }
+    .nav-mobile-item:hover { background: var(--accent-subtle); text-decoration: none; }
+    .nav-mobile-item-danger { color: var(--color-error-soft); }
     .nav-account { position: relative; display: flex; align-items: center; }
     .nav-account-trigger {
       display: inline-flex; align-items: center; gap: 6px; min-height: 36px;
@@ -113,18 +177,23 @@
     .nav-account-item:hover { background: var(--accent-subtle); color: var(--text-primary); text-decoration: none; }
     .nav-account-item.logout { color: var(--color-error-soft); }
     .nav-account-item .menu-hint { font-family: var(--font-mono); font-size: 0.6875rem; color: var(--text-muted); }
+    /* wikihub-31s3 + wikihub-n6l7: search reachable at every viewport AND
+       for every visitor (auth + anon). Default to inline-flex so it shows on
+       the marketing landing page too; below 640px we collapse the label and
+       ⌘K kbd to icon-only (40x40 touch target). */
     .search-trigger {
-      display: none; -webkit-appearance: none; appearance: none;
+      display: inline-flex; -webkit-appearance: none; appearance: none;
       background: var(--search-trigger-bg) !important; border: 1px solid var(--control-border);
       border-radius: var(--radius-sm); color: var(--text-muted); cursor: pointer;
-      font-size: 0.75rem; font-family: var(--font-body); min-height: 32px;
-      align-items: center; gap: 6px; padding: 6px 12px;
+      font-size: 0.75rem; font-family: var(--font-body); min-height: 40px; min-width: 40px;
+      align-items: center; gap: 6px; padding: 6px 10px;
     }
     .search-trigger:hover { border-color: var(--border-emphasis); color: var(--text-secondary); }
     .search-trigger kbd { font-family: var(--font-mono); font-size: 0.625rem; background: var(--bg-elevated); padding: 1px 4px; border-radius: 3px; border: 1px solid var(--border-default); }
-    {% if current_user and current_user.is_authenticated %}
-    @media (min-width: 640px) { .search-trigger { display: flex; } }
-    {% endif %}
+    @media (max-width: 639px) {
+      .search-trigger .search-label-text { display: none; }
+      .search-trigger kbd { display: none; }
+    }
     @media (min-width: 640px) { .nav { padding: 0 24px; } }
 
     /* ── btn (used elsewhere on landing) ── */
@@ -703,6 +772,7 @@
     }
     .anon-success-modal .anon-actions .btn-primary:hover { background: var(--accent-hover); }
   </style>
+<script defer src="https://analytics.ideaflow.app/ideaflow.js" data-product="wikihub" data-respect-dnt="true" data-privacy="strict"></script>
 </head>
 <body>
 
@@ -773,7 +843,7 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-private)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         </div>
         <h3>Per-file access control</h3>
-        <p>Public, private, unlisted, or shared &mdash; per page. One declarative ACL file controls it all, or use the visual dropdown.</p>
+        <p>Public, private, unlisted, or shared &mdash; per page. One declarative ACL file controls content visibility while internal <code>.wikihub/*</code> plumbing stays hidden.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon accent">
@@ -914,7 +984,7 @@
     <div class="cta-banner-inner">
       <h2>Start publishing in seconds</h2>
       <p>Create your first wiki for free. No credit card, no build pipeline, no waiting.</p>
-      <a href="/auth/login" class="btn btn-primary">Get started</a>
+      <a rel="nofollow" href="/auth/login" class="btn btn-primary">Get started</a>
     </div>
   </section>
 
@@ -1065,7 +1135,10 @@ document.querySelectorAll('[data-account-menu]').forEach(menu => {
   });
 });
 </script>
-{% if current_user and current_user.is_authenticated %}
+{# wikihub-n6l7 + (mobile bug 2026-05-19): search overlay/modal+script must be
+   present for anonymous visitors too, since the search trigger is shown to
+   everyone now. data-username falls back to empty string for anon, which
+   search.js falsy-checks before offering the "+ Create" affordance. #}
 <style>
 .search-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 200; }
 .search-overlay.open { display: block; }
@@ -1078,14 +1151,53 @@ document.querySelectorAll('[data-account-menu]').forEach(menu => {
 .search-modal.open { display: block; }
 @media (max-width: 767px) {
   .search-modal.open { top: 0; left: 0; right: 0; bottom: 0; transform: none; width: 100%; max-width: none; border-radius: 0; max-height: 100vh; }
+  .search-modal.open #search-results { max-height: calc(100vh - 120px); }
 }
-.search-input {
-  width: 100%; padding: 16px 20px; border: none; outline: none;
-  background: transparent; color: var(--text-primary);
-  font-size: 1.125rem; font-family: var(--font-body);
+.search-modal-header {
+  display: flex; align-items: stretch;
   border-bottom: 1px solid var(--border-default);
 }
+.search-input {
+  flex: 1 1 auto; min-width: 0;
+  padding: 16px 20px; border: none; outline: none;
+  background: transparent; color: var(--text-primary);
+  font-size: 1.125rem; font-family: var(--font-body);
+}
 .search-input::placeholder { color: var(--text-muted); }
+.search-close {
+  flex: 0 0 auto;
+  width: 44px; height: 44px; min-width: 44px;
+  align-self: center; margin-right: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: none; cursor: pointer;
+  color: var(--text-muted); font-size: 1.5rem; line-height: 1;
+  border-radius: var(--radius-md);
+  padding: 0;
+}
+.search-close:hover { color: var(--text-primary); background: var(--bg-base); }
+.search-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.search-scope {
+  display: none; align-items: center; gap: 6px; padding: 4px 12px;
+  font-size: 0.75rem; color: var(--text-tertiary);
+  border-bottom: 1px solid var(--border-default);
+}
+.search-scope.active { display: flex; }
+.search-scope-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 99px;
+  border: 1px solid var(--accent); color: var(--accent);
+  font-family: var(--font-mono); font-size: 0.6875rem;
+}
+.search-scope-pill button {
+  background: none; border: none; color: var(--text-muted);
+  cursor: pointer; padding: 0; font-size: 0.75rem; line-height: 1;
+}
+.search-scope-pill button:hover { color: var(--text-primary); }
+.search-scope-global {
+  font-family: var(--font-mono); font-size: 0.6875rem;
+  color: var(--text-muted); cursor: pointer;
+}
+.search-scope-global:hover { color: var(--text-secondary); }
 #search-results { max-height: 400px; overflow-y: auto; }
 .search-result {
   display: block; padding: 12px 20px; text-decoration: none;
@@ -1100,13 +1212,8 @@ document.querySelectorAll('[data-account-menu]').forEach(menu => {
 .search-create { display: block; padding: 12px 20px; color: var(--accent); font-size: 0.875rem; text-decoration: none; font-weight: 500; }
 .search-create:hover { background: var(--accent-subtle); text-decoration: none; }
 </style>
-<div class="search-overlay" id="search-overlay"></div>
-<div class="search-modal" id="search-modal" data-username="{{ current_user.username }}">
-  <input type="text" class="search-input" id="search-input" placeholder="Search wikis..." autocomplete="off">
-  <div id="search-results"></div>
-</div>
+{% include '_search_modal.html' %}
 <script src="{{ url_for('static', filename='js/search.js') }}"></script>
-{% endif %}
 <script>
 // theme toggle: cycle Auto → Light → Dark, persist in localStorage
 (function(){
@@ -1137,5 +1244,16 @@ document.querySelectorAll('[data-account-menu]').forEach(menu => {
   });
 })();
 </script>
+<script>
+// PWA service worker (also registered from base.html — landing.html doesn't extend base)
+(function(){
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function(){
+      navigator.serviceWorker.register('/static/sw.js', { scope: '/' }).catch(function(){});
+    });
+  }
+})();
+</script>
+{% include '_wit_feedback.html' %}
 </body>
 </html>
