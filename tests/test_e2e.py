@@ -6126,8 +6126,9 @@ def test_html_embed_inline_iframe(client, api_key):
         "![[deck.html|600]]\n\n"
         "![[other.html]]\n"
     )
-    html = render_page(md, wiki_owner="agent1", wiki_slug="embed-wiki",
-                       current_page_path="wiki/index.md")
+    with repository_transaction(writing=False):
+        html = render_page(md, wiki_owner="agent1", wiki_slug="embed-wiki",
+                           current_page_path="wiki/index.md")
 
     # opted-in deck.html -> sandboxed iframe pointing at the standalone serve URL
     raw_url = "/@agent1/embed-wiki/wiki/deck.html"
@@ -6226,7 +6227,8 @@ def test_html_viewer_embedded_in_reader_chrome(client, api_key):
     # (b) the sidebar tree gives the .html entry a URL ending in ?view=1
     owner = User.query.filter_by(username="agent1").first()
     wiki = Wiki.query.filter_by(owner_id=owner.id, slug="viewer-wiki").first()
-    tree = _build_sidebar_tree("agent1", "viewer-wiki", wiki, public=False)
+    with repository_transaction(writing=False):
+        tree = _build_sidebar_tree("agent1", "viewer-wiki", wiki, public=False)
 
     def find_item(items, path):
         for item in items:
