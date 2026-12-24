@@ -167,6 +167,14 @@ def _apply_repo_changes_once(repo, changes, message, author_name, author_email):
         for change in changes:
             action = change["action"]
             path = change["path"]
+            if "expected_content" in change:
+                # Recheck against the exact parent on every CAS retry.
+                try:
+                    original = _git_bytes(repo, "cat-file", "blob", f"{head}:{path}")
+                except subprocess.CalledProcessError as exc:
+                    raise RefUpdateConflict(path) from exc
+                if original != change["expected_content"].encode("utf-8"):
+                    raise RefUpdateConflict(path)
             if action == "create" and head:
                 entry = _git(repo, "ls-tree", head, "--", path)
                 if entry:
