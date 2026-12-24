@@ -11730,6 +11730,168 @@ def _band_fixture(client, api_key):
     return h
 
 
+def test_shared_private_sections(client, api_key):
+    """<!-- private @user --> shows a band to the named accounts, read-only, in
+    the reader and one API field, and to nobody else anywhere (wikihub-td1)."""
+    from app.content_utils import marker_audience, shared_view, strip_private_bands
+    from app.private_bands import PrivateBandConflict, merge_into_bands
+    app = client.application
+    h = _band_fixture(client, api_key)
+    reader, editor = _BAND_STATE["bandreader"], _BAND_STATE["bandeditor"]
+    page = ("---\ntitle: Band Notes\nvisibility: public-edit\n---\n# Notes\n\npublic intro\n\n"
+            "<!-- private @bandreader @someoneelse -->\n## Shared heading\n\nSHAREDTOKEN [[band-target]]\n<!-- /private -->\n\n"
+            "middle\n\n<!-- private -->\nOWNERTOKEN\n<!-- /private -->\n\npublic outro\n")
+    r = _band_req(client, "put", "/api/v1/wikis/agent1/bands/pages/notes.md", json={"content": page}, headers=h)
+    assert r.status_code == 200, r.data
+    browsers = {"owner": _band_browser(app, api_key), "reader": _band_browser(app, reader),
+                "editor": _band_browser(app, editor), "anon": _band_browser(app)}
+    api, web = "/api/v1/wikis/agent1/bands/pages/notes.md", "/@agent1/bands/notes"
+
+    def get(who, url, **kw):
+        return _band_req(browsers[who], "get", url, **kw).get_data(as_text=True)
+
+    owner_html = get("owner", web)
+    assert "Private · you and @bandreader, @someoneelse" in owner_html and "Private · only you" in owner_html
+    for url in (web, web + "?fragment=1"):
+        body = get("reader", url)
+        assert "SHAREDTOKEN" in body and "OWNERTOKEN" not in body, url
+        assert "someoneelse" not in body and "WHPRIVATEBAND" not in body and "private @" not in body, url
+    assert "Private · shared with you" in get("reader", web)
+    # Everyone else, and every other surface for the named reader.
+    others = [(who, url, {}) for who in ("editor", "anon") for url in (web, web + "?fragment=1", api)]
+    others += [("reader", url, {}) for url in (
+        web + "/edit", "/@agent1/bands/-/suggest/notes", web + "/history", "/api/v1/search?q=SHAREDTOKEN",
+        "/@agent1/bands/llms.txt", "/llms-full.txt")]
+    others += [(who, web, {"headers": {"Accept": "text/markdown"}}) for who in ("reader", "editor", "anon")]
+    others += [(who, api, {"headers": {"Accept": "text/markdown"}}) for who in ("reader", "editor", "anon")]
+    for who, url, kw in others:
+        body = get(who, url, **kw)
+        for token in ("SHAREDTOKEN", "OWNERTOKEN", "Shared heading"):
+            assert token not in body.replace("q=SHAREDTOKEN", ""), f"{who} {url}: {token} leaked"
+    archive = _band_req(browsers["reader"], "get", "/@agent1/bands.zip").data
+    with zipfile.ZipFile(io.BytesIO(archive)) as z:
+        assert "SHAREDTOKEN" not in z.read("notes.md").decode()
+
+    # API: a separate field, so a read-modify-write of `content` stays safe.
+    rh, eh = ({"Authorization": f"Bearer {key}"} for key in (reader, editor))
+    r = _band_req(app.test_client(), "get", api, headers=rh)
+    data = r.get_json()
+    assert "SHAREDTOKEN" not in data["content"] and "no-store" in r.headers["Cache-Control"]
+    shared = data["content_with_shared_sections"]
+    assert "SHAREDTOKEN" in shared and "OWNERTOKEN" not in shared and "@" not in shared, shared
+    assert "content_with_shared_sections" not in _band_req(app.test_client(), "get", api, headers=eh).get_json()
+    r = _band_req(app.test_client(), "put", api, json={"content": data["content"].replace("public intro", "edited intro")}, headers=rh)
+    assert r.status_code == 200, r.data
+    full = _band_req(client, "get", api, headers=h).get_json()["content"]
+    assert "edited intro" in full and "SHAREDTOKEN" in full and "OWNERTOKEN" in full and full.count("<!-- private") == 2
+
+    # A named account that cannot open the page gets nothing.
+    locked = "---\ntitle: L\nvisibility: private\n---\nx\n\n<!-- private @bandeditor -->\nLOCKEDTOKEN\n<!-- /private -->\n"
+    r = _band_req(client, "post", "/api/v1/wikis/agent1/bands/pages", json={"path": "locked.md", "content": locked, "visibility": "private"}, headers=h)
+    assert r.status_code == 201, r.data
+    r = _band_req(app.test_client(), "get", "/api/v1/wikis/agent1/bands/pages/locked.md", headers=eh)
+    assert r.status_code == 403 and b"LOCKEDTOKEN" not in r.data
+    r = _band_req(browsers["editor"], "get", "/@agent1/bands/locked")
+    assert r.status_code == 403 and b"LOCKEDTOKEN" not in r.data
+
+    # Removing the name revokes access on the next request.
+    r = _band_req(client, "put", api, json={"content": page.replace(" @bandreader", "")}, headers=h)
+    assert r.status_code == 200 and "SHAREDTOKEN" not in get("reader", web)
+
+    # Marker parsing fails closed.
+    assert marker_audience("<!-- private @a, @b-c -->") == {"a", "b-c"}
+    for marker in ("<!-- private -->", "<!-- private from @a -->", "<!-- private @a: x -->", "<!-- private @a\n<!-- private -->"):
+        assert marker_audience(marker) == frozenset(), marker
+    nested = "<!-- private @a -->\none\n<!-- private -->\ntwo\n<!-- /private -->\nend\n"
+    assert shared_view(nested, "a") is None and shared_view(page, "Bandreader") is None and shared_view(page, None) is None
+
+    # A name given up by rename or deletion cannot be claimed by someone else.
+    def account(name):
+        r = _band_req(app.test_client(), "post", "/api/v1/accounts", json={"username": name})
+        return r.status_code, {"Authorization": f"Bearer {(r.get_json() or {}).get('api_key')}"}, (r.get_json() or {}).get("api_key")
+    _, gone, gone_key = account("retiree")
+    rename = lambda headers, name: _band_req(app.test_client(), "patch", "/api/v1/accounts/me", json={"username": name}, headers=headers).status_code
+    assert rename(gone, "retiree2") == 200 and account("retiree")[0] == 409
+    assert rename(rh, "retiree") == 409, "nor by renaming"
+    assert rename(gone, "retiree") == 200, "the same account may take its name back"
+    r = _band_req(_band_browser(app, gone_key), "post", "/delete-account", json={"confirm": "retiree"})
+    assert r.status_code == 200, r.data
+    assert account("retiree")[0] == 409 and account("retiree2")[0] == 409
+
+    # The editor dialog gets section positions from the server's parser.
+    text = "\U0001f512 a\n\n<!-- private @a -->\nx\n\n    <!-- /private -->\n\ny\n<!-- /private -->\n\n<!-- private -->\nz <!-- private @b -->\n"
+    url = "/@agent1/bands/-/private-sections"
+    found = _band_req(browsers["owner"], "post", url, json={"content": text}).get_json()["sections"]
+    units = text.encode("utf-16-le")
+    assert units[found[0]["start"] * 2:found[0]["end"] * 2].decode("utf-16-le") == text[text.index("<!--"):text.index("\n\n<!-- private -->")]
+    assert [(f["people"], f["damaged"]) for f in found] == [(["a"], False), ([], True)], found
+    assert _band_req(browsers["reader"], "post", url, json={"content": text}).status_code == 403
+
+    # A contributor cannot swallow an owner-only band with their own marker.
+    owned = "intro\n\n<!-- private -->\nOWNERTOKEN\n<!-- /private -->\n"
+    base = strip_private_bands(owned)
+    for inject in ("<!-- private @mallory -->\n", "<!-- private @mallory -->\n```\n", "<!-- private @mallory\n", "```\n"):
+        for submitted in (base + inject, base.rstrip("\n") + "\n" + inject, inject + base):
+            try:
+                merged = merge_into_bands(owned, submitted)
+            except PrivateBandConflict:
+                continue
+            assert "OWNERTOKEN" not in (shared_view(merged, "mallory") or ""), (inject, merged)
+            assert "OWNERTOKEN" not in strip_private_bands(merged), (inject, merged)
+    r = _band_req(client, "put", api, json={"content": _BAND_NOTES}, headers=h)
+    assert r.status_code == 200, r.data
+
+
+def test_text_scanners():
+    """tests/test_wikilink_extraction.py has no runner of its own."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "wikilink_extraction", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_wikilink_extraction.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name, check in vars(module).items():
+        if name.startswith("test_"):
+            check()
+
+
+def test_encrypted_sections(client, api_key):
+    """Ciphertext blocks render as a sandboxed locked frame, round-trip byte for
+    byte, stay out of search, and malformed ones stay plain code (wikihub-vha).
+    The browser half is tests/browser/encrypted_section.mjs."""
+    import html as _html
+    from urllib.parse import unquote as _unquote
+    h = {"Authorization": f"Bearer {api_key}"}
+    r = _band_req(client, "post", "/api/v1/wikis", json={"slug": "encrypted", "title": "Encrypted"}, headers=h)
+    assert r.status_code == 201, r.data
+    hint = 'Budget "><script>x</script> $a$'
+    block = {"v": 1, "hint": hint, "iter": 600000, "salt": "c2FsdHNhbHRzYWx0c2FsdA", "iv": "aXZpdml2aXZpdml2", "ct": "CIPHERTOKEN_abc-123"}
+    fence = "```wikihub-encrypted\n" + json.dumps(block) + "\n```\n"
+    bad = "```wikihub-encrypted\n" + json.dumps({**block, "iter": 1, "ct": "BADTOKEN"}) + "\n```\n"
+    deep = "```wikihub-encrypted\n" + "[" * 100000 + "\n```\n"
+    content = "# Locked\n\nvisible intro\n\n" + fence + "\nvisible outro\n\n" + bad + "\n" + deep
+    r = _band_req(client, "post", "/api/v1/wikis/agent1/encrypted/pages",
+                  json={"path": "p.md", "content": content, "visibility": "public"}, headers=h)
+    assert r.status_code == 201, r.data
+    anon = client.application.test_client()
+    body = _band_req(anon, "get", "/@agent1/encrypted/p").get_data(as_text=True)
+    frames = re.findall(r'<iframe class="encrypted-section-frame"[^>]*>', body)
+    assert len(frames) == 1, f"one valid block, got {len(frames)}"
+    assert "allow-same-origin" not in frames[0] and 'sandbox="allow-scripts' in frames[0], frames[0]
+    src = _html.unescape(re.search(r'src="([^"]+)"', frames[0]).group(1))
+    path, fragment = src.split("#", 1)
+    assert json.loads(_unquote(fragment)) == block, "frame must receive the block unchanged"
+    assert "<script>x</script>" not in body, "hint must be escaped"
+    assert "BADTOKEN" in body, "malformed block stays an ordinary code block"
+    frame = _band_req(anon, "get", path)
+    page = frame.get_data(as_text=True)
+    assert frame.status_code == 200 and "default-src 'none'" in page and "connect-src" not in page
+    data = _band_req(client, "get", "/api/v1/wikis/agent1/encrypted/pages/p.md", headers=h).get_json()
+    assert fence in data["content"], "stored block must round-trip byte for byte"
+    assert "CIPHERTOKEN" not in (data["excerpt"] or "") and "Budget" not in (data["excerpt"] or ""), data["excerpt"]
+    hits = _band_req(client, "get", "/api/v1/search?q=CIPHERTOKEN_abc", headers=h).get_json()["results"]
+    assert hits == [], hits
+
+
 def test_private_bands_owner_render(client, api_key):
     _band_fixture(client, api_key)
     owner = _band_browser(client.application, api_key)
@@ -13781,6 +13943,8 @@ def run_all():
             ("global activity rows avoid nested anchors", lambda: test_global_activity_rows_do_not_nest_anchors(client, key)),
             ("global activity pagination", lambda: test_activity_pagination(client, key)),
             ("anonymous search total filters normalized plumbing", lambda: test_anonymous_search_total_filters_normalized_plumbing(client, key)),
+            ("link and section scanners stay linear (wikihub-td1)", test_text_scanners),
+            ("encrypted sections: locked frame, round-trip, no search leak (wikihub-vha)", lambda: test_encrypted_sections(client, key)),
             ("private bands: owner render + label (wikihub-oorq)", lambda: test_private_bands_owner_render(client, key)),
             ("private bands: anon reader surfaces stripped", lambda: test_private_bands_anon_reader_surfaces(client, key)),
             ("private bands: search + excerpt band-free", lambda: test_private_bands_search_and_excerpt(client, key)),
@@ -13797,6 +13961,7 @@ def run_all():
             ("private bands: unclosed + code-protected", lambda: test_private_bands_unclosed_and_protected(client, key)),
             ("private bands: agent surface docs", lambda: test_private_bands_agent_surface_docs(client)),
             ("private bands: unclosed-fence injection rejected (review C1)", lambda: test_private_bands_fence_injection_rejected(client, key)),
+            ("private sections shared with accounts (wikihub-td1)", lambda: test_shared_private_sections(client, key)),
             ("private bands: normalized merge base is clean (review 2)", lambda: test_private_bands_normalized_merge_is_clean(client, key)),
             ("private bands: scanner line breaks + leading hr (review 3/4)", lambda: test_private_bands_scanner_edge_cases(client, key)),
             ("partial grantee history/diff/sidebar hide private pages (wikihub-vv7q, wikihub-sk06)", lambda: test_partial_grantee_history_and_diff_hide_private_pages(app, client, key)),

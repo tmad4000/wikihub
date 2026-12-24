@@ -19,7 +19,7 @@ import os
 import subprocess
 import tempfile
 
-from app.content_utils import count_private_bands, has_private_bands, strip_private_bands
+from app.content_utils import band_inventory, has_private_bands, strip_private_bands
 
 
 class PrivateBandConflict(Exception):
@@ -87,10 +87,13 @@ def merge_into_bands(current_full, submitted, base=None, normalize=None):
         raise PrivateBandConflict(conflicted)
     # Integrity: everything that was private must still be private. The
     # visible text of the merge must equal the visible text the contributor
-    # submitted, and no owner band may have been deactivated.
+    # submitted, and every owner band must survive with the same text and the
+    # same audience. Without the last part a contributor could open
+    # ``<!-- private @themselves -->`` just above an owner-only band and have
+    # it swallowed by their own shared band.
     if (
         _visible_signature(merged) != _visible_signature(submitted)
-        or count_private_bands(merged) < count_private_bands(ours)
+        or band_inventory(ours) - band_inventory(merged)
     ):
         _, conflicted = _git_merge_file(ours, base, submitted, diff3=True)
         raise PrivateBandConflict(conflicted)

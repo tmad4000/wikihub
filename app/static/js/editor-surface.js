@@ -812,6 +812,19 @@
       state.storedFm = splitFrontmatter(ta.value).fm;
     },
     splitFrontmatter: splitFrontmatter,
+    // Offset of the Visual caret in the textarea Markdown. A throwaway embed
+    // atom marks the spot, is read back and removed again; falls back to the
+    // end of the page (used by encrypted-section.js).
+    caretOffset: function () {
+      var a = api();
+      var before = ta.value;
+      if (state.mode !== 'visual' || !a) return before.length;
+      var mark = 'caret-' + Math.random().toString(36).slice(2);
+      try { a.run('embed', mark); flush(); } catch (_e) {}
+      var at = ta.value.indexOf('![[' + mark + ']]');
+      if (at !== -1) ta.value = ta.value.split('![[' + mark + ']]').join('');
+      return at === -1 ? ta.value.length : at;
+    },
   };
   window.WikihubEditorSurface = surface;
 
@@ -860,7 +873,8 @@
     if (editorConfig.isOwner) {
       // Private sections (Markdown tab): Cmd/Ctrl+Shift+P wraps the selected
       // lines (or the current line) in owner-only <!-- private --> markers, each
-      // on its own line. Non-owner editors never load band markers.
+      // on its own line. private-section.js can share the section. Non-owner
+      // editors never load band markers.
       ta.addEventListener('keydown', function (event) {
         if (!((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === 'p' || event.key === 'P'))) return;
         event.preventDefault();
