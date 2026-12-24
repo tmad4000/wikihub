@@ -146,9 +146,11 @@ def apply_repo_changes(username, slug, changes, message, author_name="wikihub", 
     raise RefUpdateConflict(f"refs/heads/main kept moving in {username}/{slug}; gave up after {_REF_UPDATE_ATTEMPTS} attempts")
 
 
-def _apply_repo_changes_once(repo, changes, message, author_name, author_email):
+def _apply_repo_changes_once(repo, changes, message, author_name, author_email, *, expected_head=None):
     """One read-tree → commit → CAS attempt. None means the ref moved; retry."""
     head = _head_commit(repo)
+    if expected_head is not None and head != expected_head:
+        return None
     idx = tempfile.mktemp(prefix="wikihub-sync-", suffix=".idx")
     env = {"GIT_INDEX_FILE": idx}
     author_env = {
