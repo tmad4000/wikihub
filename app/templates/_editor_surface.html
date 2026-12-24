@@ -9,7 +9,7 @@
       initial_mode    "visual" | "markdown" (server-side ?mode= hint; the
                       script may still switch per stored preference / probe)
     The textarea is the source of truth the form submits. -#}
-{%- set editor_asset_v = "td1-1" -%}
+{%- set editor_asset_v = "td1-2" -%}
 {%- if not initial_mode -%}
 {%- set initial_mode = 'markdown' if request.args.get('mode') == 'markdown' else 'visual' -%}
 {%- endif -%}

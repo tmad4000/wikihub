@@ -35,7 +35,7 @@ PRIVATE_OPEN_RE = re.compile(r"<!--\s*private(?:\s[\s\S]*?)?-->", re.IGNORECASE)
 PRIVATE_CLOSE_RE = re.compile(r"<!--\s*/private\s*-->", re.IGNORECASE)
 _SHARED_OPEN_RE = re.compile(r"<!--\s*private((?:[\s,]+@[\w-]+)+)\s*-->", re.IGNORECASE)
 _RAW_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:.*?\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL)
-WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(\|([^\]]+))?\]\]")
+_WIKILINK_STOP_RE = re.compile(r"[\]|]")
 
 _SCAN_MD = MarkdownIt("commonmark", {"html": True})
 
@@ -177,9 +177,43 @@ def _is_link_target(target):
     return bool(target) and not any(ch in target for ch in "\n\r\x00") and len(target.encode("utf-8")) <= MAX_WIKILINK_TARGET_BYTES
 
 
+def _iter_wikilinks(text):
+    """(start, end, target, label or None) of each [[target]] / [[target|label]].
+
+    Matches the same text as the regex it replaced (kept in
+    tests/test_wikilink_extraction.py) but takes linear time: on text full of unclosed "[[" that pattern rescans to the end from
+    every bracket, so one page could hold a worker for minutes (wikihub-td1)."""
+    pos = 0
+    stop = close = -1
+    while (start := text.find("[[", pos)) != -1:
+        if stop < start + 2:
+            match = _WIKILINK_STOP_RE.search(text, start + 2)
+            if not match:
+                return
+            stop = match.start()
+        if stop > start + 2:
+            if text.startswith("]]", stop):
+                yield start, stop + 2, text[start + 2:stop], None
+                pos = stop + 2
+                continue
+            if text[stop] == "|":
+                if close <= stop:
+                    close = text.find("]", stop + 1)
+                    if close == -1:
+                        close = len(text)
+                if close > stop + 1 and text.startswith("]]", close):
+                    yield start, close + 2, text[start + 2:stop], text[stop + 1:close]
+                    pos = close + 2
+                    continue
+            # Every "[[" before this stop fails the same way.
+            pos = stop
+        else:
+            pos = start + 1
+
+
 def extract_wikilinks(content):
     _, body = parse_markdown_document(content)
-    targets = (match.group(1).strip() for match in WIKILINK_RE.finditer(body))
+    targets = (target.strip() for _, _, target, _ in _iter_wikilinks(body))
     return [target for target in targets if _is_link_target(target)]
 
 
@@ -201,17 +235,17 @@ def rewrite_wikilinks(content, old_aliases, new_path):
     else:
         new_target_no_ext = new_path
 
-    def replacement(match):
-        target = match.group(1).strip()
+    out = []
+    pos = 0
+    for start, end, target, label in _iter_wikilinks(content):
+        target = target.strip()
         if target not in old_aliases:
-            return match.group(0)
-        label = match.group(3)
+            continue
         rewritten_target = new_path if target.endswith(".md") else new_target_no_ext
-        if label is None:
-            return f"[[{rewritten_target}]]"
-        return f"[[{rewritten_target}|{label}]]"
-
-    return WIKILINK_RE.sub(replacement, content)
+        suffix = "" if label is None else f"|{label}"
+        out += [content[pos:start], f"[[{rewritten_target}{suffix}]]"]
+        pos = end
+    return "".join(out) + content[pos:]
 
 
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
@@ -246,10 +280,15 @@ def _in_protected_range(index, protected):
 
 
 def _scan_private_markers(body):
+    # No marker can end after the last "-->". Stopping there keeps the search
+    # linear when a page repeats "<!-- private" without closing the comment.
+    limit = body.rfind("-->") + 3
+    if limit < 3:
+        return []
     protected = _protected_ranges(body)
     markers = []
     for pattern, kind in ((PRIVATE_OPEN_RE, "open"), (PRIVATE_CLOSE_RE, "close")):
-        for match in pattern.finditer(body):
+        for match in pattern.finditer(body, 0, limit):
             if _in_protected_range(match.start(), protected):
                 continue
             markers.append((match.start(), match.end(), kind))
@@ -268,7 +307,7 @@ def _split_frontmatter_raw(content):
     if not match:
         return "", content
     prefix = content[:match.end()]
-    if PRIVATE_OPEN_RE.search(prefix) or PRIVATE_CLOSE_RE.search(prefix):
+    if "-->" in prefix and (PRIVATE_OPEN_RE.search(prefix) or PRIVATE_CLOSE_RE.search(prefix)):
         return "", content
     inner = _LINE_BREAK_RE.split(prefix, maxsplit=1)[1] if _LINE_BREAK_RE.search(prefix) else ""
     inner = re.sub(r"(?:^|\r?\n|\r)(?:---|\.\.\.)[ \t]*(?:\r?\n|\r)?\Z", "", inner)
@@ -324,6 +363,22 @@ def band_inventory(content):
     non-owner write must leave intact (app/private_bands.py)."""
     _, body = _split_frontmatter_raw(content or "")
     return Counter((band[4], "".join(body[band[2]:band[3]].split())) for band in _bands(body))
+
+
+def describe_bands(content):
+    """Bands for the owner's editor dialog, so the browser never parses
+    markers itself. Offsets into ``content`` count UTF-16 units, as JavaScript
+    does. ``damaged``: unclosed, or holding a second open marker."""
+    prefix, body = _split_frontmatter_raw(content or "")
+    opens = [start for start, _, kind in _scan_private_markers(body) if kind == "open"]
+
+    def at(index):
+        return len((prefix + body[:index]).encode("utf-16-le", "surrogatepass")) // 2
+    return [{
+        "start": at(start), "end": at(end), "inner_start": at(inner_start), "inner_end": at(inner_end),
+        "people": sorted(audience),
+        "damaged": inner_end == end or any(inner_start <= pos < inner_end for pos in opens),
+    } for start, end, inner_start, inner_end, audience in _bands(body)]
 
 
 def shared_view(content, username):
@@ -397,8 +452,8 @@ def band_wikilink_targets(content):
 # holding one line of JSON ciphertext. Encryption happens in the browser; the
 # server never has the passphrase or the text.
 ENCRYPTED_FENCE_INFO = "wikihub-encrypted"
-_ENCRYPTED_BLOCK_RE = re.compile(
-    r"^```" + ENCRYPTED_FENCE_INFO + r"[ \t]*\r?\n.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
+_ENCRYPTED_OPEN_RE = re.compile(r"^```" + ENCRYPTED_FENCE_INFO + r"[ \t]*\r?\n", re.MULTILINE)
+_ENCRYPTED_CLOSE_RE = re.compile(r"^```[ \t]*$", re.MULTILINE)
 _B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -427,4 +482,12 @@ def parse_encrypted_block(text):
 
 def strip_encrypted_blocks(content):
     """Drop encrypted sections from text headed for excerpts and search."""
-    return _ENCRYPTED_BLOCK_RE.sub("", content) if content else content
+    if not content:
+        return content
+    out = []
+    pos = 0
+    # Without a close, no later opening has one either: stop (linear time).
+    while (start := _ENCRYPTED_OPEN_RE.search(content, pos)) and (end := _ENCRYPTED_CLOSE_RE.search(content, start.end())):
+        out.append(content[pos:start.start()])
+        pos = end.end()
+    return "".join(out) + content[pos:]

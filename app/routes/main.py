@@ -11,7 +11,7 @@ from app.auth_utils import security_event, set_user_email
 from app.acl import grants_for_user, list_all_grants, parse_acl
 from app.discovery import DISCOVERABLE_VISIBILITIES, discoverable_page_for_wiki, discoverable_wiki_ids, visible_wikis_for_owner
 from app.git_sync import read_file_from_repo
-from app.models import Wiki, Page, ApiKey, User, Star, Fork, MagicLoginToken, UsernameRedirect, ExternalIdentity, utcnow
+from app.models import Wiki, Page, ApiKey, User, Star, Fork, MagicLoginToken, RetiredUsername, UsernameRedirect, ExternalIdentity, utcnow
 from app.page_utils import content_page_path_filter, is_content_page_path
 from app.routes import main_bp
 from app.trust import trusted_user_clause
@@ -386,6 +386,8 @@ def delete_account_api():
     ApiKey.query.filter_by(user_id=user_id).delete()
     MagicLoginToken.query.filter_by(user_id=user_id).delete()
     UsernameRedirect.query.filter_by(user_id=user_id).delete()
+    RetiredUsername.query.filter_by(user_id=user_id).update({"user_id": None})
+    RetiredUsername.retire(username)
 
     for wiki in wikis:
         db.session.delete(wiki)

@@ -77,7 +77,8 @@ def load_page_redirects(username, slug):
 
 def _plain_excerpt(text, length=200):
     """strip markdown syntax to produce a plain-text excerpt."""
-    t = text
+    # An excerpt needs only the start; these patterns are slow on long bracket runs.
+    t = text[:4000]
     t = re.sub(r"\[\[([^|\]]+)\|([^\]]+)\]\]", r"\2", t)  # [[target|display]] → display
     t = re.sub(r"\[\[([^\]]+)\]\]", r"\1", t)              # [[page]] → page
     t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)         # [text](url) → text

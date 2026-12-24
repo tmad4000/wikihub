@@ -86,6 +86,11 @@ def validate_username(value: str, exclude_user_id: Optional[int] = None) -> Opti
         return f"'{value}' is a reserved subdomain name"
     if wiki_subdomain_conflicts(value):
         return f"'{value}' is already claimed as a wiki subdomain"
+    from app import db
+    from app.models import RetiredUsername
+    retired = db.session.get(RetiredUsername, RetiredUsername.hash(value))
+    if retired and (retired.user_id is None or retired.user_id != exclude_user_id):
+        return f"'{value}' belonged to another account and cannot be reused"
     return None
 
 

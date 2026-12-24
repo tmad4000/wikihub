@@ -29,5 +29,29 @@ def test_limit_is_in_bytes_not_characters():
     assert extract_wikilinks("[[" + "\U0001F600" * 300 + "]]") == []
 
 
+def test_scanners_match_the_old_patterns_in_linear_time():
+    import random
+    import re
+    import time
+    from app.content_utils import (
+        _iter_wikilinks, describe_bands, rewrite_wikilinks, strip_encrypted_blocks, strip_private_bands)
+    link = re.compile(r"\[\[([^\]|]+)(\|([^\]]+))?\]\]")
+    block = re.compile(r"^```wikihub-encrypted[ \t]*\r?\n.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
+    rng = random.Random(7)
+    for _ in range(20000):
+        text = "".join(rng.choice("[[]]|a \n") for _ in range(rng.randrange(24)))
+        assert list(_iter_wikilinks(text)) == [
+            (m.start(), m.end(), m.group(1), m.group(3)) for m in link.finditer(text)], repr(text)
+        text = "".join(rng.choice(["```wikihub-encrypted\n", "```", "\n", "x", " "]) for _ in range(rng.randrange(12)))
+        assert strip_encrypted_blocks(text) == block.sub("", text), repr(text)
+    assert rewrite_wikilinks("[[a]] [[a|x]] [[b]] [[a.md]]", {"a", "a.md"}, "n/c.md") == "[[n/c]] [[n/c|x]] [[b]] [[n/c.md]]"
+    started = time.monotonic()
+    for unit in ("[", "[[a|", "<!-- private ", "<!-- private @a ", "```wikihub-encrypted\nx\n"):
+        text = unit * (100_000 // len(unit))
+        for scan in (extract_wikilinks, describe_bands, strip_private_bands, strip_encrypted_blocks):
+            scan(text)
+    assert time.monotonic() - started < 30, "a scanner is no longer linear"
+
+
 def test_nul_in_target_is_ignored():
     assert extract_wikilinks("[[bad\x00target]] [[good]]") == ["good"]

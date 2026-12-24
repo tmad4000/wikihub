@@ -65,7 +65,8 @@
   // Insert at the first blank line at or after `pos` that is outside the
   // frontmatter, any code fence and any private section, so a list, table or
   // paragraph is not cut and one private section never ends another early.
-  function insertAfter(text, pos, block) {
+  // `avoid`: section ranges from the server, when the caller has them.
+  function insertAfter(text, pos, block, avoid) {
     var fm = window.WikihubEditorSurface.splitFrontmatter(text).fm.length;
     var at = fm, open = null, band = false, lines = text.slice(fm).split('\n');
     pos = Math.max(pos, fm);
@@ -75,7 +76,8 @@
       else if (m && m[1][0] === open[0] && m[1].length >= open.length && !m[2].trim()) open = null;
       else if (!open) {
         (lines[i].match(/<!--\s*\/?private\b/gi) || []).forEach(function (t) { band = t.indexOf('/') === -1; });
-        if (!band && end >= pos && !lines[i].trim()) break;
+        if (!band && end >= pos && !lines[i].trim()
+          && !(avoid || []).some(function (s) { return at > s.start && at < s.end; })) break;
       }
       at = end + 1;
     }

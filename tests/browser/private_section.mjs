@@ -136,6 +136,39 @@ try {
   await owner.frameLocator('dialog .encrypted-section-frame').getByRole('button', { name: 'Encrypt and insert' }).waitFor();
   check('passphrase option opens the encrypted editor', true);
 
+  // 5b. awkward pages: the dialog must never publish part of a section
+  const setPage = async (body) => { await api('PUT', `/api/v1/wikis/${O}/guide/pages/Plan.md`, { content: '---\ntitle: Plan\nvisibility: public\n---\n' + body }, keys.owner); await owner.goto(`${url}/edit?mode=markdown`); };
+  const select = (from, to) => owner.evaluate(([a, b]) => { const t = document.getElementById('editor-textarea'); t.focus(); t.setSelectionRange(t.value.indexOf(a), t.value.indexOf(b) + b.length); }, [from, to]);
+  const band = '<!-- private -->\nExample:\n\n    <!-- /private -->\n\nDEEPSECRET\n<!-- /private -->';
+  await setPage(`intro\n\n${band}\n\noutro\n`);
+  await select('intro', 'intro');
+  await owner.click('#private-section-btn');
+  await dlg.locator('textarea').fill('NEWSECRET');
+  await dlg.getByRole('button', { name: 'Insert section' }).click();
+  await dlg.waitFor({ state: 'detached' });
+  await saveForm(owner);
+  text = await stored();
+  check('a marker inside code does not end the section', text.includes(band) && text.includes('<!-- private -->\nNEWSECRET\n<!-- /private -->') && !(await sees(anon, 'SECRET')), text);
+  await setPage('intro\n\n<!-- private -->\nONESECRET\nTWOSECRET\n<!-- /private -->\n\noutro\n');
+  await select('<!-- private -->', 'ONESECRET');
+  await owner.click('#private-section-btn');
+  await dlg.locator('select').selectOption('-1');
+  check('a selection that cuts a section is not moved', (await dlg.locator('textarea').inputValue()) === '');
+  await dlg.locator('textarea').fill('THREESECRET');
+  await dlg.getByRole('button', { name: 'Insert section' }).click();
+  await dlg.waitFor({ state: 'detached' });
+  await saveForm(owner);
+  check('the cut section stays whole', (await stored()).includes('<!-- private -->\nONESECRET\nTWOSECRET\n<!-- /private -->') && !(await sees(anon, 'SECRET')));
+  await setPage('intro\n\n```\nopen fence\n');
+  await select('open fence', 'open fence');
+  await owner.click('#private-section-btn');
+  await dlg.locator('textarea').fill('FENCESECRET');
+  await dlg.getByRole('button', { name: 'Insert section' }).click();
+  check('a section that would land in code is refused', /nothing was inserted/.test(await dlg.locator('.msg', { hasText: 'nothing' }).textContent()));
+  await setPage(`intro\n\n<!-- private @${names.other} -->\nplanted\n\n<!-- private -->\nmine\n<!-- /private -->\n`);
+  await owner.click('#private-section-btn');
+  check('nested markers block the dialog', await dlg.getByRole('button', { name: /section$/ }).isDisabled() && /not closed/.test(await dlg.locator('.msg').textContent()));
+
   // 6. phone width, light theme
   const phone = await newPage(keys.owner, { viewport: { width: 375, height: 740 }, colorScheme: 'light' });
   await phone.goto(`${url}/edit?mode=markdown`);

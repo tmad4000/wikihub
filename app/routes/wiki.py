@@ -19,6 +19,7 @@ from app.acl import can_read, can_write, grants_for_user, matches_serve_inline, 
 from app.backlinks import get_backlinks_for_page
 from app.content_utils import (
     content_for_viewer,
+    describe_bands,
     has_private_bands,
     shared_view,
     parse_markdown_document,
@@ -2580,6 +2581,18 @@ def preview_page(username, slug):
     markdown = content.get("content", "")
     html = render_page(markdown, owner.username, wiki.slug, mark_private_bands=_is_owner(wiki))
     return {"html": html}
+
+
+@wiki_bp.route("/@<username>/<slug>/-/private-sections", methods=["POST"])
+def describe_private_sections(username, slug):
+    """Where the private sections are in the owner's unsaved text. Stores nothing."""
+    owner, wiki, _ = _get_owner_and_wiki_or_404(username, slug)
+    if not _is_owner(wiki):
+        return jsonify(error="forbidden"), 403
+    content = (request.get_json(silent=True) or {}).get("content")
+    if not isinstance(content, str):
+        return jsonify(error="bad_request"), 400
+    return jsonify(sections=describe_bands(content))
 
 
 def _non_owner_visibility_content(page_path, content, acl_rules):
