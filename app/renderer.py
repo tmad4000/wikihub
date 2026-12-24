@@ -29,6 +29,7 @@ from app.content_utils import (
     _split_frontmatter_raw,
     parse_encrypted_block,
     parse_markdown_document,
+    _bands,
     strip_private_bands,
 )
 from markupsafe import escape as _escape
@@ -563,23 +564,30 @@ _LOCK_SVG = (
     '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
 )
 _BAND_TITLE = "Only you can see this section. Everyone else, including people you share this wiki with, sees nothing here."
+_BAND_SHARED_TITLE = "Only you and the people named here can see this section, and only if they can open the page."
+_BAND_VIEWER_TITLE = "The wiki owner shared this section with you. Other readers do not see it."
+_BAND_OPEN_RE = re.compile(rf"{_BAND_OPEN_SENTINEL}x(\d+)x")
 
 
 def _mark_private_band_sentinels(content):
     """Owner view: replace each active band's open/close marker with a sentinel
     paragraph so the rendered HTML can wrap the band in a labelled section.
-    Markers inside code blocks are left literal."""
+    Markers inside code blocks are left literal. Returns the content and the
+    audience of each band, indexed by the number in its open sentinel."""
     prefix, body = _split_frontmatter_raw(content)
     markers = _scan_private_markers(body)
     if not markers:
-        return content, False
+        return content, None
+    audiences = [band[4] for band in _bands(body)]
+    opened = 0
     out = []
     cursor = 0
     in_band = False
     for start, end, kind in markers:
         if kind == "open" and not in_band:
             out.append(body[cursor:start])
-            out.append(f"\n\n{_BAND_OPEN_SENTINEL}\n\n")
+            out.append(f"\n\n{_BAND_OPEN_SENTINEL}x{opened}x\n\n")
+            opened += 1
             cursor = end
             in_band = True
         elif kind == "close" and in_band:
@@ -590,34 +598,46 @@ def _mark_private_band_sentinels(content):
     out.append(body[cursor:])
     if in_band:
         out.append(f"\n\n{_BAND_CLOSE_SENTINEL}\n")  # unclosed: private to EOF
-    return prefix + "".join(out), True
+    return prefix + "".join(out), audiences
 
 
-def _wrap_private_band_html(html):
-    open_html = (
-        f'{_PRIVATE_BAND_OPEN_HTML} aria-label="Private section, only you can see this">'
-        f'<span class="private-band-label" title="{_BAND_TITLE}">{_LOCK_SVG} Private · only you</span>'
-    )
-    html = re.sub(rf"<p>\s*{_BAND_OPEN_SENTINEL}\s*</p>", open_html, html)
+def _wrap_private_band_html(html, audiences, shared_with_viewer=False):
+    def open_html(match):
+        index = int(match.group(1))
+        names = sorted(audiences[index]) if index < len(audiences) else []
+        if shared_with_viewer:
+            aria, title, label = "Private section shared with you", _BAND_VIEWER_TITLE, "Private · shared with you"
+        elif names:
+            who = ", ".join(f"@{name}" for name in names)  # [\w-]+ only, safe in HTML
+            aria, title, label = f"Private section shared with {who}", _BAND_SHARED_TITLE, f"Private · you and {who}"
+        else:
+            aria, title, label = "Private section, only you can see this", _BAND_TITLE, "Private · only you"
+        return (
+            f'{_PRIVATE_BAND_OPEN_HTML} aria-label="{aria}">'
+            f'<span class="private-band-label" title="{title}">{_LOCK_SVG} {label}</span>'
+        )
+    html = re.sub(rf"<p>\s*{_BAND_OPEN_RE.pattern}\s*</p>", open_html, html)
     html = re.sub(rf"<p>\s*{_BAND_CLOSE_SENTINEL}\s*</p>", _PRIVATE_BAND_CLOSE_HTML, html)
     # Sentinels that did not land in their own paragraph (e.g. a marker inside
     # a list item) still must not render as text.
-    html = html.replace(_BAND_OPEN_SENTINEL, "").replace(_BAND_CLOSE_SENTINEL, "")
+    html = _BAND_OPEN_RE.sub("", html).replace(_BAND_CLOSE_SENTINEL, "")
     return html
 
 
-def render_page(content, wiki_owner=None, wiki_slug=None, current_page_path=None, mark_private_bands=False, ugc_links=None):
+def render_page(content, wiki_owner=None, wiki_slug=None, current_page_path=None, mark_private_bands=False, ugc_links=None, shared_with_viewer=False):
     """render a wiki page with wikilink resolution.
     ugc_links: force nofollow/ugc on external links. None = decide from the
     wiki owner's trust (app.trust); callers pass True for anonymous pages.
     current_page_path: the page's path in the repo (e.g. 'wiki/courses/cs224n.md')
     used to resolve relative markdown links like ../raw/foo.md
 
-    mark_private_bands: True only when the viewer owns the wiki. Bands are then
+    mark_private_bands: True only when the viewer owns the wiki, or when
+    ``content`` came from shared_view() for this viewer (then also pass
+    shared_with_viewer=True, which only changes the label). Bands are then
     rendered inside a labelled ``<section class="private-band">``. When False,
     any band still present is STRIPPED here (defence in depth: a route that
     forgot content_for_viewer degrades to "stripped", never "rendered")."""
-    bands_marked = False
+    bands_marked = None
     if content:
         if mark_private_bands:
             content, bands_marked = _mark_private_band_sentinels(content)
@@ -731,8 +751,8 @@ def render_page(content, wiki_owner=None, wiki_slug=None, current_page_path=None
 
     html = _prepend_frontmatter_h1(content, html)
 
-    if bands_marked:
-        html = _wrap_private_band_html(html)
+    if bands_marked is not None:
+        html = _wrap_private_band_html(html, bands_marked, shared_with_viewer)
     if ugc_links is None:
         try:
             from app.moderation import content_needs_ugc

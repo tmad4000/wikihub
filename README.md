@@ -282,6 +282,21 @@ inside code blocks are literal; an unclosed band is private to the end of the
 file. Non-owner edits are 3-way merged around the bands; an edit that cannot
 merge is saved as a suggestion instead (HTTP 409).
 
+To share a section, name the accounts in the marker:
+
+```markdown
+<!-- private @alice @bob -->
+Only the owner, alice and bob see this.
+<!-- /private -->
+```
+
+They see it in the reader and in the page API's read-only
+`content_with_shared_sections` field, if they can open the page. Search, history,
+clones, comments, Ask and the Curator still treat it as owner-only, and only the
+owner can edit it. In the editor, press **Private section** to add a section or
+change who sees it. Anything after `private` other than `@username` tokens keeps
+the section owner-only.
+
 ### Encrypted sections
 
 For text the server must not be able to read, press **Encrypted section** in the

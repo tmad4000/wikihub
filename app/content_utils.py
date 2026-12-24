@@ -1,5 +1,6 @@
 import json
 import re
+from collections import Counter
 from collections.abc import Iterable
 
 import frontmatter
@@ -8,24 +9,31 @@ from markdown_it import MarkdownIt
 from app.acl import normalize_page_visibility
 
 
-# Private bands ("private sections"): owner-only regions inside a page.
+# Private bands ("private sections"): regions inside a page that only the wiki
+# owner, plus any accounts named in the open marker, can see.
 #
 #   <!-- private -->
 #   ...only the wiki owner sees this...
 #   <!-- /private -->
 #
+#   <!-- private @alice @bob -->
+#   ...the wiki owner, alice and bob see this...
+#   <!-- /private -->
+#
 # Rules (see docs/private-sections.md and AGENTS.md "key invariants"):
 # - Markers are case-insensitive and tolerate whitespace inside the comment.
-# - Any extra text in the OPEN marker (e.g. ``<!-- private @alice -->``) is
-#   still a plain owner-only open marker in v1 — never "less private". This
-#   keeps a future per-user grant syntax (wikihub-td1) from being opened by an
-#   older server.
+# - The OPEN marker shares a band only when everything after ``private`` is
+#   ``@username`` tokens (wikihub-td1). Any other text means owner-only.
+# - Sharing is read-only and opt-in per surface: strip_private_bands removes
+#   EVERY band unless a caller asks for shared_view(content, username).
 # - Markers inside fenced/indented code blocks are literal text.
-# - No nesting: a second open inside a band is ignored.
+# - No nesting: a second open inside a band does not start a new band, but it
+#   can only narrow who sees the band (audiences are intersected).
 # - An unclosed band is private to the end of the file (fails closed).
 # - Frontmatter is never inside a band.
 PRIVATE_OPEN_RE = re.compile(r"<!--\s*private(?:\s[\s\S]*?)?-->", re.IGNORECASE)
 PRIVATE_CLOSE_RE = re.compile(r"<!--\s*/private\s*-->", re.IGNORECASE)
+_SHARED_OPEN_RE = re.compile(r"<!--\s*private((?:[\s,]+@[\w-]+)+)\s*-->", re.IGNORECASE)
 _RAW_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:.*?\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(\|([^\]]+))?\]\]")
 
@@ -281,36 +289,65 @@ def has_private_bands(content):
     return any(kind == "open" for _, _, kind in _scan_private_markers(body))
 
 
-def count_private_bands(content):
-    """Number of active private bands (open markers honoured by the stripper)."""
-    if not content:
-        return 0
-    _, body = _split_frontmatter_raw(content)
-    count = 0
-    in_private = False
-    for _, _, kind in _scan_private_markers(body):
-        if kind == "open" and not in_private:
-            count += 1
-            in_private = True
-        elif kind == "close" and in_private:
-            in_private = False
-    return count
+def marker_audience(marker):
+    """Usernames an open marker shares its band with (empty = owner only)."""
+    match = _SHARED_OPEN_RE.fullmatch(marker)
+    return frozenset(re.findall(r"@([\w-]+)", match.group(1))) if match else frozenset()
+
+
+def _bands(body):
+    """(start, end, inner_start, inner_end, audience) of each band in ``body``;
+    start/end include the markers. An unclosed band runs to the end."""
+    bands = []
+    current = None
+    for m_start, m_end, kind in _scan_private_markers(body):
+        if kind == "open":
+            audience = marker_audience(body[m_start:m_end])
+            if current is None:
+                current = (m_start, m_end, audience)
+            else:
+                current = (current[0], current[1], current[2] & audience)
+        elif current is not None:
+            bands.append((current[0], m_end, current[1], m_start, current[2]))
+            current = None
+    if current is not None:
+        bands.append((current[0], len(body), current[1], len(body), current[2]))
+    return bands
 
 
 def _band_spans(body):
-    """Yield (start, end) character spans of each band in ``body``, markers
-    included. An unclosed band runs to the end of the body."""
-    spans = []
-    start = None
-    for m_start, m_end, kind in _scan_private_markers(body):
-        if kind == "open" and start is None:
-            start = m_start
-        elif kind == "close" and start is not None:
-            spans.append((start, m_end))
-            start = None
-    if start is not None:
-        spans.append((start, len(body)))
-    return spans
+    return [(band[0], band[1]) for band in _bands(body)]
+
+
+def band_inventory(content):
+    """Counter of (audience, text without whitespace) for every band: what a
+    non-owner write must leave intact (app/private_bands.py)."""
+    _, body = _split_frontmatter_raw(content or "")
+    return Counter((band[4], "".join(body[band[2]:band[3]].split())) for band in _bands(body))
+
+
+def shared_view(content, username):
+    """READ-ONLY markdown for a non-owner some bands are shared with: their
+    bands kept inside plain ``<!-- private -->`` markers (the other names are
+    not disclosed), every other band removed. None when nothing is shared, so
+    callers keep using the stripped content. The caller must already have
+    checked that ``username`` can read the page. Never feed this to an editor,
+    a suggestion, an index or an LLM prompt."""
+    if not content or not username:
+        return None
+    prefix, body = _split_frontmatter_raw(content)
+    bands = _bands(body)
+    if not any(username in band[4] for band in bands):
+        return None
+    out = []
+    cursor = 0
+    for start, end, inner_start, inner_end, audience in bands:
+        out.append(body[cursor:start])
+        if username in audience:
+            out.append("<!-- private -->" + body[inner_start:inner_end] + "<!-- /private -->")
+        cursor = end
+    out.append(body[cursor:])
+    return prefix + "".join(out)
 
 
 def strip_private_bands(content):
@@ -334,7 +371,8 @@ def strip_private_bands(content):
 
 def content_for_viewer(content, *, viewer_is_owner):
     """Return content exactly as stored for the wiki owner, band-stripped for
-    everyone else (ACL grantees and public-edit editors included).
+    everyone else (ACL grantees, public-edit editors and people a band is
+    shared with included; the reader adds shared bands through shared_view).
 
     This is THE choke point: no route may hand repo content to a non-owner
     (response, template, LLM prompt, proposal row, diff, index) without going

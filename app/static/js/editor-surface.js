@@ -873,7 +873,8 @@
     if (editorConfig.isOwner) {
       // Private sections (Markdown tab): Cmd/Ctrl+Shift+P wraps the selected
       // lines (or the current line) in owner-only <!-- private --> markers, each
-      // on its own line. Non-owner editors never load band markers.
+      // on its own line. private-section.js can share the section. Non-owner
+      // editors never load band markers.
       ta.addEventListener('keydown', function (event) {
         if (!((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === 'p' || event.key === 'P'))) return;
         event.preventDefault();

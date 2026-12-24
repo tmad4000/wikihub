@@ -451,6 +451,29 @@ a:hover { text-decoration: underline; }
   font: inherit; color: var(--text-secondary); background: transparent; cursor: pointer;
   border: 1px solid var(--border-emphasis); border-radius: var(--radius-sm); padding: 2px 8px;
 }
+.private-section-form { padding: 16px; display: grid; gap: 12px; color: var(--text-primary); font-size: 0.9375rem; }
+.private-section-form h2 { margin: 0; font-size: 1rem; }
+.private-section-form label.block { display: grid; gap: 4px; font-size: 0.8125rem; color: var(--text-secondary); }
+.private-section-form textarea, .private-section-form select, .private-section-form input[type="text"] {
+  width: 100%; min-width: 0; font: inherit; font-size: 16px; color: var(--text-primary); background: var(--bg-base);
+  border: 1px solid var(--border-emphasis); border-radius: var(--radius-sm); padding: 7px 9px;
+}
+.private-section-form textarea { min-height: 130px; resize: vertical; }
+.private-section-form fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 6px; }
+.private-section-form legend { padding: 0 0 4px; font-size: 0.8125rem; color: var(--text-secondary); }
+.private-section-form .choice { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
+.private-section-form [hidden] { display: none !important; }
+.private-section-form .note { margin: 0; font-size: 0.8125rem; color: var(--text-secondary); }
+.private-section-form .msg { margin: 0; font-size: 0.8125rem; color: var(--color-private); }
+.private-section-form .msg:empty { display: none; }
+.private-section-form .actions, .private-section-people { display: flex; flex-wrap: wrap; gap: 8px; }
+.private-section-form button {
+  font: inherit; font-size: 0.875rem; min-height: 38px; padding: 6px 12px; cursor: pointer; color: var(--text-primary);
+  background: transparent; border: 1px solid var(--border-emphasis); border-radius: var(--radius-sm);
+}
+.private-section-form button.primary { font-weight: 600; color: var(--text-on-accent); background: var(--accent); border-color: var(--accent); }
+.private-section-suggestions { display: grid; gap: 4px; }
+.private-section-suggestions button { text-align: left; }
 .encrypt-section-btn:hover { color: var(--text-primary); border-color: var(--border-strong); }
 .toc-private { color: var(--color-private); }
 
@@ -671,7 +694,7 @@ document.addEventListener('DOMContentLoaded', () => {
 </script>
 {% include '_footer.html' %}
 <script src="{{ url_for('static', filename='js/search.js') }}"></script>
-<script src="{{ url_for('static', filename='js/encrypted-section.js') }}?v=1" defer></script>
+<script src="{{ url_for('static', filename='js/encrypted-section.js') }}?v=2" defer></script>
 <script>
 // hover preview cards — LessWrong-style stacking
 (function() {

@@ -17,6 +17,7 @@ from app.backlinks import get_backlinks_for_page
 from app.content_utils import (
     content_for_viewer,
     has_private_bands,
+    shared_view,
     parse_markdown_document,
     replace_body_keep_frontmatter,
     set_visibility_in_content,
@@ -102,6 +103,21 @@ def _stored_page_visibility(*candidates):
         if normalized:
             return normalized
     return "private"
+
+
+def _render_for_viewer(owner, wiki, path, content, **kwargs):
+    """render_page for the current viewer. ``content`` is what the route
+    already resolved for them (owner: full; everyone else: band-stripped), and
+    the route has already checked that they can read the page. Sections shared
+    with this account are added here, for display only."""
+    is_owner = _is_owner(wiki)
+    shared = None
+    if content is not None and not is_owner and current_user.is_authenticated:
+        shared = shared_view(read_file_from_repo(owner.username, wiki.slug, path, public=False), current_user.username)
+    return render_page(
+        content if shared is None else shared, owner.username, wiki.slug, current_page_path=path,
+        mark_private_bands=is_owner or shared is not None, shared_with_viewer=shared is not None, **kwargs,
+    )
 
 
 def _get_backlinks(page, wiki):
@@ -1168,8 +1184,8 @@ def user_profile(username):
         if personal_content:
             # nofollow ugc must also honour a curation judgement on the index page itself (wikihub-f3b7)
             from app.moderation import content_needs_ugc
-            personal_rendered_html = render_page(
-                personal_content, owner.username, personal_wiki.slug, mark_private_bands=is_owner,
+            personal_rendered_html = _render_for_viewer(
+                owner, personal_wiki, personal_index_path, personal_content,
                 ugc_links=content_needs_ugc(owner.username, personal_wiki.slug, personal_index_path))
             personal_sidebar = _build_sidebar_tree(owner.username, personal_wiki.slug, personal_wiki, public=use_public, current_path="index.md")
         elif any(wiki.id == personal_wiki.id for wiki in wikis):
@@ -1355,7 +1371,7 @@ def wiki_index(username, slug):
         page = type("Page", (), {"path": page_path, "title": wiki.title, "visibility": "private", "updated_at": wiki.updated_at})()
 
     is_owner = _is_owner(wiki)
-    rendered_html = render_page(content, owner.username, wiki.slug, current_page_path=page_path, mark_private_bands=is_owner)
+    rendered_html = _render_for_viewer(owner, wiki, page_path, content)
     management_items = _folder_listing(owner.username, wiki.slug, wiki, "", public=False) if is_owner else None
     user_name = current_user.username if current_user.is_authenticated else None
     user_can_edit = is_owner or can_write(page_path, acl_rules, user_name, page.visibility if page else None)
@@ -2323,7 +2339,7 @@ def wiki_page(username, slug, page_path):
             items=items,
             sidebar_items=_sidebar_for_wiki(owner.username, wiki.slug, wiki, access=(use_public, acl_filter_user), current_path=page_path.strip("/")),
             folder_path=page_path.strip("/"),
-            rendered_html=render_page(content, owner.username, wiki.slug, current_page_path=content_path, mark_private_bands=_is_owner(wiki)) if content else None,
+            rendered_html=_render_for_viewer(owner, wiki, content_path, content) if content else None,
             breadcrumb=breadcrumb,
             sibling_wikis=siblings,
         )
@@ -2456,9 +2472,8 @@ def wiki_page(username, slug, page_path):
     if not page:
         page = type("Page", (), {"path": file_path, "title": os.path.basename(file_path).replace(".md", ""), "visibility": resolve_visibility(file_path, acl_rules), "updated_at": wiki.updated_at})()
 
-    rendered_html = render_page(
-        content, owner.username, wiki.slug, current_page_path=file_path,
-        mark_private_bands=is_owner,
+    rendered_html = _render_for_viewer(
+        owner, wiki, file_path, content,
         ugc_links=True if getattr(page, "anonymous", False) else None,
     )
 

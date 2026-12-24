@@ -65,6 +65,11 @@ function nodeDecrypt(b, pass) {
   d.setAuthTag(ct.subarray(-16));
   return Buffer.concat([d.update(ct.subarray(0, -16)), d.final()]).toString();
 }
+const openCompose = async (p) => { // the owner reaches it through "Private section"
+  await p.click('#private-section-btn');
+  await p.getByLabel('Anyone with a passphrase (encrypted)').check();
+  await p.getByRole('button', { name: 'Continue' }).click();
+};
 const saveForm = async (p) => {
   await p.click('.btn-save');
   await p.waitForURL((u) => !u.pathname.endsWith('/edit'), { timeout: 15000 });
@@ -78,7 +83,7 @@ try {
   // 1. create from Visual, caret in the first paragraph
   await page.goto(`${W}/Plan/edit?mode=visual`);
   await page.click('#milkdown-editor .ProseMirror p');
-  await page.click('#encrypt-section-btn');
+  await openCompose(page);
   const text = `# Numbers\n\n- ${SECRET} **bold**\n- see https://example.com/a\n\n<img src=x onerror=alert(1)>`;
   await dlg.locator('#c-text').fill(text);
   await dlg.locator('#c-hint').fill('Budget');
@@ -144,7 +149,7 @@ try {
   // 4. edit the section and change its passphrase, from Markdown
   await page.goto(`${W}/Plan/edit?mode=markdown`);
   await page.$eval('#editor-textarea', (el) => { const i = el.value.indexOf('"ct"'); el.focus(); el.setSelectionRange(i, i); });
-  await page.click('#encrypt-section-btn');
+  await openCompose(page);
   await dlg.locator('#c-old').fill(PASS);
   await dlg.locator('#c-open').click();
   await dlg.locator('#c-text').waitFor({ timeout: 15000 });

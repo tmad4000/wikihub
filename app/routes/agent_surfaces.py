@@ -66,7 +66,7 @@ def llms_txt():
         "- Reader assistant (humans in the reader UI): POST /api/v1/wikis/{owner}/{slug}/ask {question, page_path?} answers from pages the caller can read, with cited page links; read-only, server-run, rate-limited. Agents should read pages directly instead.",
         "- Sidebar order: owners write .wikihub/sidebar.md via the page API (# Heading = group, - [[page|Label]], - folder/, - ... = rest); see /AGENTS.md",
         "- CLI: `pipx install wikihub-cli` then `wikihub signup`, `wikihub write`, `wikihub read`, `wikihub search` (see /AGENTS.md)",
-        "- Private sections: Wrap lines in `<!-- private -->` … `<!-- /private -->` to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports.",
+        "- Private sections: Wrap lines in `<!-- private -->` … `<!-- /private -->` to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports. Name accounts in the marker, `<!-- private @alice @bob -->`, to let them read the section too, if they can open the page; the API gives them `content_with_shared_sections`.",
         "",
         "## Discovery feeds",
         "- [Recent activity](/activity): public page creations and updates",
@@ -673,7 +673,7 @@ and `X-Content-Type-Options: nosniff`.
 
 ## private sections
 
-Wrap lines in `<!-- private -->` … `<!-- /private -->` to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports.
+Wrap lines in `<!-- private -->` … `<!-- /private -->` to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports. Name accounts in the marker, `<!-- private @alice @bob -->`, to let them read the section too, if they can open the page; the API gives them `content_with_shared_sections`.
 
 ```
 <!-- private -->
@@ -687,6 +687,11 @@ an unclosed band is private to the end of the file. If a non-owner edit cannot
 be merged around the owner's private sections, the API answers 409
 `{"error":"conflict","reason":"private_bands"}` and saves the edit as a
 suggestion. Private sections are not a place for secrets.
+
+Named accounts see the section in the reader and in the read-only
+`content_with_shared_sections` field of the page API, never in `content`. Only
+the owner can edit it. Anything after `private` other than `@username` tokens
+makes the section owner-only.
 
 ## encrypted sections
 

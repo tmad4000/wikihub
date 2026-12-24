@@ -37,6 +37,7 @@ from app.page_utils import content_page_path_filter, is_content_page_path, is_wi
 from app.private_bands import CONFLICT_MESSAGE, PrivateBandConflict, create_conflict_proposal, merge_into_bands
 from app.content_utils import (
     content_for_viewer,
+    shared_view,
     page_reference_aliases,
     parse_markdown_document,
     rewrite_wikilinks,
@@ -1195,6 +1196,14 @@ def read_page(owner, slug, page_path):
         "curation": curation_effective(owner_id=owner_user.id, wiki_id=wiki.id, page_id=page.id),
     }
 
+    # Sections shared with this account (wikihub-td1). A separate read-only
+    # field: `content` stays the text a non-owner may edit and send back.
+    shared = None
+    if user and not is_owner:
+        shared = shared_view(read_file_from_repo(owner_user.username, wiki.slug, page.path, public=False), user.username)
+    if shared is not None:
+        body_payload["content_with_shared_sections"] = shared
+
     # Optional include=backlinks (comma-separated for forward compatibility:
     # ?include=backlinks,outgoing_links could be supported later in the same shape).
     includes = {tok.strip() for tok in (request.args.get("include") or "").split(",") if tok.strip()}
@@ -1212,6 +1221,8 @@ def read_page(owner, slug, page_path):
     resp = jsonify(body_payload)
     if etag:
         resp.headers["ETag"] = etag
+    if shared is not None:
+        resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 

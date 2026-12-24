@@ -6,15 +6,16 @@ database, search index, clones, exports and backups hold only ciphertext.
 
 ## Use it
 
-In the editor, press **Encrypted section** in the status bar, write the text and
-choose a passphrase of at least 12 characters. The locked section goes in at the
-caret. Save the page as usual. Press the button again to edit an existing
+In the editor, press **Private section** in the status bar and choose **Anyone
+with a passphrase** (editors who do not own the wiki press **Encrypted
+section**). Write the text and choose a passphrase of at least 12 characters. The locked section goes in at the
+caret. Save the page as usual. Do the same again to edit an existing
 section. In the reader, anyone who can open the page can type the passphrase and
 press **Unlock**. Text shows headings, lists, bold, code and links; other
 Markdown shows as typed.
 
 `<!-- private -->` sections are different: they are stored as readable text and
-hidden from everyone but the owner.
+hidden from everyone but the owner and any accounts named in the marker.
 
 ## Limits
 
