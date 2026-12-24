@@ -13720,6 +13720,51 @@ def test_annotation_independent_review_fixes(app, client, key):
         db.session.commit()
 
 
+def test_contributions(client, key):
+    from app.git_sync import read_file_from_repo, apply_repo_changes, RefUpdateConflict
+
+    headers = {"Authorization": f"Bearer {key}"}
+    base = "/api/v1/wikis/agent1/agent1/pages"
+    for visibility, mode, enabled in [
+        ("unlisted-edit", "asks", True), ("public-edit", "list", True),
+        ("public-edit", "off", False), ("public", "asks", False), ("private", "asks", False),
+    ]:
+        slug = f"circle-{visibility}-{mode}"
+        path = slug + ".md"
+        content = f"---\nvisibility: {visibility}\ncontributions: {mode}\n---\n\n# Circle\n\nOriginal\n"
+        created = client.post(base, headers=headers, json=dict(
+            path=path, content=content, visibility=visibility))
+        assert created.status_code == 201, created.data
+        endpoint = f"/@agent1/agent1/-/contribute/{created.json['id']}"
+        reader = client.get("/@agent1/agent1/" + slug)
+        assert (b'id="contribute"' in reader.data) == enabled
+        data = dict(name="Alex", mode=mode, items=[f"Request {i}" for i in range(50)])
+        if not enabled:
+            assert client.post(endpoint, json=data).status_code == 404
+            continue
+        for invalid in [[], ["x\n## Replace"], ["x"] * 101, [None], ["x" * 1001]]:
+            assert client.post(endpoint, json=dict(data, items=invalid)).status_code == 400
+        original = read_file_from_repo("agent1", "agent1", path)
+        for _ in range(2):
+            response = client.post(endpoint, json=data)
+            assert response.status_code == 200, response.data
+        second = dict(data, name="Jo", items=["<img src=x> [[embed]]"])
+        assert client.post(endpoint, json=second).status_code == 200
+        result = read_file_from_repo("agent1", "agent1", path)
+        assert result.startswith(original) and result.count("## Alex") == 1
+        assert result.count(" · Request ") == 50 and "## Jo" in result
+        assert "<img" not in result and "[[embed]]" not in result
+        assert ("Alex’s asks" in result) == (mode == "asks")
+        try:
+            apply_repo_changes("agent1", "agent1", [dict(
+                action="write", path=path, expected_content=original, content="stale")], "race")
+        except RefUpdateConflict:
+            pass
+        else:
+            raise AssertionError("Stale contribution overwrote a newer edit")
+        assert read_file_from_repo("agent1", "agent1", path) == result
+
+
 def run_all():
     app = setup()
 
@@ -13741,6 +13786,7 @@ def run_all():
 
         test_funcs = [
             ("wiki lifecycle", lambda: test_wiki_lifecycle(client, key)),
+            ("mobile contributions", lambda: test_contributions(client, key)),
             ("gdoc TOC anchors rewritten (wikihub-vcrq)", lambda: test_gdoc_toc_anchors_rewritten(client, key)),
             ("WYSIWYG editor surface (wikihub-s2cj)", lambda: test_wysiwyg_editor_surface(client, key)),
             ("page ETag conflict", lambda: test_page_etag_conflict(client, key)),

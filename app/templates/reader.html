@@ -978,6 +978,7 @@ a:focus-visible + .peek-trigger, .peek-trigger:focus-visible { width: 16px; opac
     </div>
     {% endif %}
 
+    {% if contribution_mode %}{% include "_contribute.html" %}{% endif %}
     {% if toc and toc|length >= 3 %}
     <nav class="toc-block inline-toc">
       <div class="toc-title">Contents</div>
