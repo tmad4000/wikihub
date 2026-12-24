@@ -11805,6 +11805,28 @@ def test_shared_private_sections(client, api_key):
     nested = "<!-- private @a -->\none\n<!-- private -->\ntwo\n<!-- /private -->\nend\n"
     assert shared_view(nested, "a") is None and shared_view(page, "Bandreader") is None and shared_view(page, None) is None
 
+    # A name given up by rename or deletion cannot be claimed by someone else.
+    def account(name):
+        r = _band_req(app.test_client(), "post", "/api/v1/accounts", json={"username": name})
+        return r.status_code, {"Authorization": f"Bearer {(r.get_json() or {}).get('api_key')}"}, (r.get_json() or {}).get("api_key")
+    _, gone, gone_key = account("retiree")
+    rename = lambda headers, name: _band_req(app.test_client(), "patch", "/api/v1/accounts/me", json={"username": name}, headers=headers).status_code
+    assert rename(gone, "retiree2") == 200 and account("retiree")[0] == 409
+    assert rename(rh, "retiree") == 409, "nor by renaming"
+    assert rename(gone, "retiree") == 200, "the same account may take its name back"
+    r = _band_req(_band_browser(app, gone_key), "post", "/delete-account", json={"confirm": "retiree"})
+    assert r.status_code == 200, r.data
+    assert account("retiree")[0] == 409 and account("retiree2")[0] == 409
+
+    # The editor dialog gets section positions from the server's parser.
+    text = "\U0001f512 a\n\n<!-- private @a -->\nx\n\n    <!-- /private -->\n\ny\n<!-- /private -->\n\n<!-- private -->\nz <!-- private @b -->\n"
+    url = "/@agent1/bands/-/private-sections"
+    found = _band_req(browsers["owner"], "post", url, json={"content": text}).get_json()["sections"]
+    units = text.encode("utf-16-le")
+    assert units[found[0]["start"] * 2:found[0]["end"] * 2].decode("utf-16-le") == text[text.index("<!--"):text.index("\n\n<!-- private -->")]
+    assert [(f["people"], f["damaged"]) for f in found] == [(["a"], False), ([], True)], found
+    assert _band_req(browsers["reader"], "post", url, json={"content": text}).status_code == 403
+
     # A contributor cannot swallow an owner-only band with their own marker.
     owned = "intro\n\n<!-- private -->\nOWNERTOKEN\n<!-- /private -->\n"
     base = strip_private_bands(owned)
@@ -11818,6 +11840,18 @@ def test_shared_private_sections(client, api_key):
             assert "OWNERTOKEN" not in strip_private_bands(merged), (inject, merged)
     r = _band_req(client, "put", api, json={"content": _BAND_NOTES}, headers=h)
     assert r.status_code == 200, r.data
+
+
+def test_text_scanners():
+    """tests/test_wikilink_extraction.py has no runner of its own."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "wikilink_extraction", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_wikilink_extraction.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name, check in vars(module).items():
+        if name.startswith("test_"):
+            check()
 
 
 def test_encrypted_sections(client, api_key):
@@ -13909,6 +13943,7 @@ def run_all():
             ("global activity rows avoid nested anchors", lambda: test_global_activity_rows_do_not_nest_anchors(client, key)),
             ("global activity pagination", lambda: test_activity_pagination(client, key)),
             ("anonymous search total filters normalized plumbing", lambda: test_anonymous_search_total_filters_normalized_plumbing(client, key)),
+            ("link and section scanners stay linear (wikihub-td1)", test_text_scanners),
             ("encrypted sections: locked frame, round-trip, no search leak (wikihub-vha)", lambda: test_encrypted_sections(client, key)),
             ("private bands: owner render + label (wikihub-oorq)", lambda: test_private_bands_owner_render(client, key)),
             ("private bands: anon reader surfaces stripped", lambda: test_private_bands_anon_reader_surfaces(client, key)),

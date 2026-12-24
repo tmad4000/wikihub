@@ -12,7 +12,7 @@ from flask import current_app, request, jsonify
 from sqlalchemy import inspect
 
 from app import db
-from app.models import User, ApiKey, MagicLoginToken, UsernameRedirect, utcnow, Wiki
+from app.models import User, ApiKey, MagicLoginToken, RetiredUsername, UsernameRedirect, utcnow, Wiki
 from app.auth_utils import (
     generate_api_key, generate_magic_login_token, hash_password, check_password,
     api_auth_required, api_auth_optional, get_current_user_from_request, rate_limit_writes,
@@ -413,6 +413,7 @@ def update_account():
                     expires_at=utcnow() + timedelta(days=90),
                 )
             )
+            RetiredUsername.retire(user.username, user.id)
             user.username = new_username
 
     if "display_name" in data:

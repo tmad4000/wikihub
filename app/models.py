@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime, timezone
 from flask_login import UserMixin
 from sqlalchemy.dialects.postgresql import TSVECTOR
@@ -445,6 +446,25 @@ class PasswordResetToken(db.Model):
     created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
 
     user = db.relationship("User")
+
+
+class RetiredUsername(db.Model):
+    """A username given up by a rename or account deletion. Page grants and
+    private sections name people by username, so nobody else may register it
+    (wikihub-td1). Only a hash is kept. user_id lets the same account take its
+    old name back; it is NULL once the account is deleted."""
+    __tablename__ = "retired_usernames"
+
+    name_hash = db.Column(db.String(64), primary_key=True)
+    user_id = db.Column(db.Integer, nullable=True, index=True)
+
+    @staticmethod
+    def hash(username):
+        return hashlib.sha256(username.lower().encode("utf-8")).hexdigest()
+
+    @classmethod
+    def retire(cls, username, user_id=None):
+        db.session.merge(cls(name_hash=cls.hash(username), user_id=user_id))
 
 
 class UsernameRedirect(db.Model):

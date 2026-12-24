@@ -4,15 +4,15 @@
  * or (handed over to encrypted-section.js) to anyone with a passphrase.
  *
  * The section is stored as <!-- private @alice @bob --> ... <!-- /private -->.
- * The server decides who sees it (app/content_utils.py); this only writes text.
+ * The server decides who sees it (app/content_utils.py) and also tells this
+ * dialog where the sections are; this only writes text.
  */
 (function () {
   'use strict';
   var ta = document.getElementById('editor-textarea');
   var button = document.getElementById('private-section-btn');
   if (!ta || !button) return;
-  var MARKER = /<!--\s*(\/?)private\b([\s\S]*?)-->/gi;
-  var NAMES = /^(?:[\s,]+@[\w-]+)+\s*$/;
+  var MARKER = /<!--\s*\/?private\b/i;
 
   function el(tag, props, children) {
     var node = document.createElement(tag);
@@ -21,54 +21,55 @@
     return node;
   }
 
-  // Character ranges of fenced code, where markers are literal text.
-  function fences(text) {
-    var out = [], open = null, at = 0;
-    text.split('\n').forEach(function (line) {
-      var m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (m && !open) open = { mark: m[1], start: at };
-      else if (m && m[1][0] === open.mark[0] && m[1].length >= open.mark.length && !m[2].trim()) { out.push([open.start, at + line.length]); open = null; }
-      at += line.length + 1;
-    });
-    if (open) out.push([open.start, text.length]);
-    return out;
-  }
-
+  // The server's own parser finds the sections, so the two can never disagree
+  // about where private text starts and ends.
   function findSections(text) {
-    var code = fences(text), out = [], open = null, m;
-    MARKER.lastIndex = 0;
-    while ((m = MARKER.exec(text))) {
-      var at = m.index;
-      if (code.some(function (c) { return at >= c[0] && at < c[1]; })) continue;
-      if (!m[1] && !open) open = { start: at, inner: MARKER.lastIndex, names: NAMES.test(m[2]) ? m[2].match(/[\w-]+/g) : [] };
-      else if (m[1] && open) {
-        open.end = MARKER.lastIndex;
-        open.raw = text.slice(open.start, open.end);
-        open.text = text.slice(open.inner, at).replace(/^\n+|\s+$/g, '');
-        out.push(open);
-        open = null;
-      }
-    }
-    return out;
+    var cfg = JSON.parse(document.getElementById('editor-config').textContent);
+    return fetch('/@' + cfg.owner + '/' + cfg.slug + '/-/private-sections', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: text }),
+    }).then(function (r) {
+      if (!r.ok) throw new Error('sections');
+      return r.json();
+    }).then(function (d) {
+      d.sections.forEach(function (s) { s.text = text.slice(s.inner_start, s.inner_end).replace(/^\n+|\s+$/g, ''); });
+      return d.sections;
+    });
+  }
+  function fingerprint(sections) {
+    return JSON.stringify(sections.map(function (s) { return s.people.slice().sort().join() + '\n' + s.text.trim(); }).sort());
   }
 
   function problem(text) {
     if (!text.trim()) return 'Write the text for this section.';
-    MARKER.lastIndex = 0;
-    if (MARKER.test(text)) return 'Remove the <!-- private --> markers from the text. This dialog adds them.';
-    var last = fences(text + '\n').pop();
-    if (last && last[1] > text.length) return 'Close the ``` code block in the text first.';
+    if (MARKER.test(text)) return 'This text contains a private section marker. Edit it in the Markdown tab instead.';
     return '';
   }
 
-  function openDialog() {
+  var opening = false;
+  function start() {
+    var surface = window.WikihubEditorSurface;
+    if (!surface || opening) return;
+    surface.flush();
+    var text = ta.value;
+    opening = true;
+    findSections(text).then(function (sections) { openDialog(text, sections); }, function () {
+      window.alert('Could not read this page\u2019s private sections. Try again.');
+    }).finally(function () { opening = false; });
+  }
+
+  function openDialog(original, sections) {
     // Read at click time: base.html loads encrypted-section.js after this file.
     var surface = window.WikihubEditorSurface, encrypted = window.WikihubEncryptedSection;
     if (!surface || !encrypted || document.querySelector('dialog.encrypted-section-dialog')) return;
     surface.flush();
-    var original = ta.value, sections = findSections(original);
+    if (ta.value !== original) { window.alert('The page changed. Press Private section again.'); return; }
+    var damaged = sections.some(function (s) { return s.damaged; });
     var markdown = surface.mode() === 'markdown';
     var selStart = ta.selectionStart, selEnd = ta.selectionEnd;
+    // Selected text moves into the new section, unless that would cut through
+    // an existing one.
+    var movable = markdown && selEnd > selStart && !MARKER.test(original.slice(selStart, selEnd))
+      && !sections.some(function (s) { return selStart < s.end && selEnd > s.start; });
     var people = [], timer = null, asked = 0;
 
     var pick = el('select');
@@ -114,7 +115,9 @@
         ? 'Not even WikiHub can read it, and a lost passphrase cannot be recovered.'
         : 'WikiHub stores this text and hides it from everyone else. For passwords, use a passphrase instead.';
       saveBtn.textContent = w === 'pass' ? 'Continue' : index >= 0 ? 'Update section' : 'Insert section';
-      msg.textContent = '';
+      msg.textContent = damaged && w !== 'pass'
+        ? 'This page has a private section that is not closed, or one inside another. Fix its markers in the Markdown tab first.' : '';
+      saveBtn.disabled = damaged && w !== 'pass';
     }
     function drawPeople() {
       chips.replaceChildren.apply(chips, people.map(function (name) {
@@ -126,8 +129,8 @@
     }
     function load() {
       var s = sections[Number(pick.value)];
-      text.value = s ? s.text : (markdown ? original.slice(selStart, selEnd) : '');
-      people = s ? s.names.slice() : [];
+      text.value = s ? s.text : (movable ? original.slice(selStart, selEnd) : '');
+      people = s ? s.people.slice() : [];
       radios[people.length ? 'people' : 'me'].checked = true;
       drawPeople();
       refresh();
@@ -182,16 +185,30 @@
       if (ta.value !== original) { msg.textContent = 'This page changed while the dialog was open. Close it and try again.'; return; }
       var names = who() === 'people' ? people.map(function (p) { return ' @' + p; }).join('') : '';
       var block = '<!-- private' + names + ' -->\n' + text.value.replace(/\s+$/, '') + '\n<!-- /private -->';
-      var s = sections[Number(pick.value)], next;
+      var s = sections[Number(pick.value)], next, base = original;
       if (s) next = original.slice(0, s.start) + block + original.slice(s.end);
       else {
-        // Moving selected text into the section: take it out of the public page.
-        var moved = markdown && selEnd > selStart;
         var pos = markdown ? selStart : surface.caretOffset();
-        next = encrypted.insertAfter(moved ? ta.value.slice(0, selStart) + ta.value.slice(selEnd) : ta.value, pos, block);
+        base = ta.value; // finding the Visual caret can tidy whitespace
+        var cut = movable ? selEnd - selStart : 0;
+        next = encrypted.insertAfter(cut ? base.slice(0, selStart) + base.slice(selEnd) : base, pos, block,
+          sections.map(function (o) { return o.start < selStart ? o : { start: o.start - cut, end: o.end - cut }; }));
       }
-      close();
-      encrypted.apply(next);
+      // Ask the server to read the result: every other section must be
+      // unchanged and this one must hold exactly this text and these people.
+      var expected = sections.filter(function (o) { return o !== s; }).concat([{ people: names ? people : [], text: text.value }]);
+      saveBtn.disabled = true;
+      findSections(next).then(function (now) {
+        saveBtn.disabled = false;
+        if (!dialog.isConnected) return;
+        if (fingerprint(now) !== fingerprint(expected) || now.some(function (o) { return o.damaged; })) {
+          msg.textContent = 'This would change what is private on the page, so nothing was inserted. Check for an unclosed code block, or edit in the Markdown tab.';
+          return;
+        }
+        if (ta.value !== base) { msg.textContent = 'This page changed while the dialog was open. Close it and try again.'; return; }
+        close();
+        encrypted.apply(next);
+      }, function () { saveBtn.disabled = false; msg.textContent = 'Could not check the section. Try again.'; });
     });
 
     // Preselect the section the Markdown caret is in.
@@ -202,5 +219,5 @@
     text.focus();
   }
 
-  button.addEventListener('click', openDialog);
+  button.addEventListener('click', start);
 })();
