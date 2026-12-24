@@ -14,6 +14,7 @@ GitHub for LLM wikis. A hosting platform for markdown knowledge bases with per-f
 - Editing: the page editor and suggest-edit open in a **Visual** editor (tables, task lists, `[[wikilinks]]`, math, `/` block menu) with a **Markdown** tab for raw source. A page the Visual editor would reformat opens in Markdown with a notice; your last tab choice is remembered per browser, and `?mode=markdown` or `?mode=visual` on an edit URL forces a mode
 - Custom domains: verify ownership with DNS and map an external hostname to a wiki
 - Data tables: sortable, filterable CSV/TSV pages with optional public Google Sheets refresh
+- Hover preview cards: wiki links preview on hover, with a per-browser opt-out in the preview card and nav menus
 - Every wiki is a real git repo — clone, push, blame, bisect
 
 ## Quick start
@@ -131,6 +132,10 @@ Authorization: Bearer wh_...
 Content negotiation: `Accept: text/markdown` on any page URL returns raw markdown. Or append `.md`.
 For the desktop reader side peek, append `?fragment=1` to a rendered page URL to get JSON
 `{title, html, url, path}` for the article body only; the route uses the same page ACL checks.
+Hover preview cards use the same rendered-page data path and can be disabled
+per browser without logging in via the "hide previews" card action or the
+`Hover previews` menu toggle; the setting is stored in localStorage as
+`wh_hover_previews=off` and syncs across open tabs.
 Use `?meta=1` on the page-read API when a client only needs the latest
 `content_hash` and `updated_at` for lightweight change polling; it enforces the
 same read permissions as a full page read and does not return page content.

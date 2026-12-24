@@ -96,6 +96,10 @@
           <span>Send feedback</span>
           <span class="menu-hint">report</span>
         </a>
+        <button type="button" class="nav-account-item" role="menuitemcheckbox" aria-checked="true" data-hover-previews-toggle>
+          <span>Hover previews</span>
+          <span class="menu-hint" data-hover-previews-state>on</span>
+        </button>
         {% if wiki_issuer_menu %}<a href="/auth/ideaflow?switch=1" class="nav-account-item">Switch account</a>
         <form action="/auth/ideaflow/logout" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -137,6 +141,9 @@
     <a href="/activity" class="nav-mobile-item" role="menuitem">Activity</a>
     <a href="/people" class="nav-mobile-item" role="menuitem">People</a>
     <a href="/agents" class="nav-mobile-item" role="menuitem">For Agents</a>
+    <button type="button" class="nav-mobile-item" role="menuitemcheckbox" aria-checked="true" data-hover-previews-toggle>
+      Hover previews: <span data-hover-previews-state>on</span>
+    </button>
     {% if current_user and current_user.is_authenticated %}
       <a href="/@{{ current_user.username }}" class="nav-mobile-item" role="menuitem">My Wiki</a>
       <a href="/shared" class="nav-mobile-item" role="menuitem">Shared</a>
@@ -177,5 +184,40 @@
   document.addEventListener('keydown', function(e){
     if (e.key === 'Escape' && menu.classList.contains('open')) close();
   });
+})();
+
+// wikihub-lzex: hover-previews on/off toggle (per-browser localStorage flag,
+// read by the hover-preview script in base.html; works logged out)
+(function(){
+  var settingKey = 'wh_hover_previews';
+  var changeEvent = 'wikihub:hover-previews-changed';
+  function isOn(){
+    try { return localStorage.getItem(settingKey) !== 'off'; }
+    catch(e){ return true; }
+  }
+  var toggles = document.querySelectorAll('[data-hover-previews-toggle]');
+  if (!toggles.length) return;
+  function render(){
+    var on = isOn();
+    toggles.forEach(function(b){
+      var s = b.querySelector('[data-hover-previews-state]');
+      if (s) s.textContent = on ? 'on' : 'off';
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  }
+  toggles.forEach(function(b){
+    b.addEventListener('click', function(){
+      try { localStorage.setItem(settingKey, isOn() ? 'off' : 'on'); } catch(e){}
+      render();
+      document.dispatchEvent(new CustomEvent(changeEvent, {
+        detail: { enabled: isOn() }
+      }));
+    });
+  });
+  document.addEventListener(changeEvent, render);
+  window.addEventListener('storage', function(e){
+    if (e.key === settingKey) render();
+  });
+  render();
 })();
 </script>
