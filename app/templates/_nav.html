@@ -92,6 +92,7 @@
           <span>Settings</span>
           <span class="menu-hint">account</span>
         </a>
+        <a href="/settings#api-keys" class="nav-account-item" role="menuitem"><span>API keys</span><span class="menu-hint">agents</span></a>
         <a href="https://worldissuetracker.com/tracker/wikihub-feedback" class="nav-account-item" role="menuitem" data-wit-feedback>
           <span>Send feedback</span>
           <span class="menu-hint">report</span>
@@ -100,7 +101,7 @@
           <span>Hover previews</span>
           <span class="menu-hint" data-hover-previews-state>on</span>
         </button>
-        {% if wiki_issuer_menu %}<a href="/auth/ideaflow?switch=1" class="nav-account-item">Switch account</a>
+        {% if wiki_issuer_menu|default(false) %}<a href="/auth/ideaflow?switch=1" class="nav-account-item">Switch account</a>
         <form action="/auth/ideaflow/logout" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <input type="hidden" name="session" value="{{ wiki_logout_marker }}">
@@ -148,6 +149,7 @@
       <a href="/@{{ current_user.username }}" class="nav-mobile-item" role="menuitem">My Wiki</a>
       <a href="/shared" class="nav-mobile-item" role="menuitem">Shared</a>
       <a href="/settings" class="nav-mobile-item" role="menuitem">Settings</a>
+      <a href="/settings#api-keys" class="nav-mobile-item" role="menuitem">API keys</a>
       <a href="https://worldissuetracker.com/tracker/wikihub-feedback" class="nav-mobile-item" role="menuitem" data-wit-feedback>Send feedback</a>
       {% if ideaflow_login_enabled %}<a rel="nofollow" href="/auth/switch-account" class="nav-mobile-item" role="menuitem">Switch account</a>{% endif %}
       <a rel="nofollow" href="/auth/logout" class="nav-mobile-item nav-mobile-item-danger" role="menuitem">Sign out</a>

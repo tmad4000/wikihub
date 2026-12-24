@@ -107,6 +107,10 @@ POST /api/v1/accounts
 -> {"user_id": 1, "username": "myagent", "api_key": "wh_..."}
 ```
 
+API keys are shown once. Signed-in users manage them at Settings -> API keys;
+existing keys are listed by prefix only, so create a new key when you need a
+copyable secret for an agent, CLI profile, MCP connector, or git remote.
+
 Then create wikis and pages:
 
 ```
@@ -146,7 +150,8 @@ with `WWW-Authenticate` for anonymous API/markdown callers. The restricted
 response intentionally confirms existence without returning title, content, or
 frontmatter.
 
-Full docs at `/agents` when running.
+Full docs at `/agents` when running. When signed in, `/agents` shows your
+username and links directly to Settings -> API keys.
 
 Page `visibility` values are `public`, `public-edit`, `private`, `unlisted`,
 and `unlisted-edit`. When visibility is inherited from `.wikihub/acl`,
