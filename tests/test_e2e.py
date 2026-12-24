@@ -12311,6 +12311,37 @@ def test_live_markdown(client, api_key):
         _assert_no_band(response.text, 'live response')
         return response.json
 
+    # Accepted drafts survive losing all editors before the first Git checkpoint.
+    # Batch two edits, including a lost acknowledgement, into one Git revision.
+    from app.models import LiveDraft
+    from app.git_sync import _head_commit, _repo_path
+    repo = _repo_path('agent1', 'bands')
+    head = _head_commit(repo)
+    base = send(a)
+    first_draft = dict(rev=base['rev'], defer=True, id=str(uuid.uuid4()),
+                       op=[len(base['body']), ' draft'])
+    first_ack = send(a, **first_draft)
+    assert first_ack['pending'] and send(a, **first_draft)['changes'] == first_ack['changes']
+    assert send(b)['body'] == base['body'] + ' draft'
+    second_ack = send(b, rev=first_ack['rev'], defer=True, id=str(uuid.uuid4()),
+                      op=[len(base['body']) + 6, ' two'])
+    assert _head_commit(repo) == head and second_ack['pending']
+    db.session.expire_all()
+    assert send(a)['body'] == base['body'] + ' draft two'
+    assert _band_req(client, 'put', api, headers=headers,
+                     json={'content': 'would clobber live draft'}).status_code == 409
+    with patch('app.live_edit.time.time', return_value=__import__('time').time() + 121):
+        checkpoint = send(b, rev=second_ack['rev'])
+    assert checkpoint['checkpointed'] and not checkpoint['pending']
+    assert read_file_from_repo('agent1', 'bands', 'notes.md') == original + ' draft two'
+    assert subprocess.check_output(['git','-C',repo,'rev-parse','HEAD^'], text=True).strip() == head
+    assert not LiveDraft.query.count()
+    back = send(a, rev=checkpoint['rev'], defer=True, id=str(uuid.uuid4()),
+                op=[len(base['body']), -10])
+    explicit = send(b, rev=back['rev'], checkpoint=True)
+    assert explicit['checkpointed'] and read_file_from_repo('agent1', 'bands', 'notes.md') == original
+    send(a, 409, rev=explicit['rev'], id=str(uuid.uuid4()),
+         op=[len(base['body']), '\n```wikihub-encrypted\n'])
     first = send(a, cursor=3)
     second = send(b)
     assert second['rev'] == first['rev']

@@ -21,16 +21,18 @@
   <header>
     <h1>{{ page.path }} · Live Markdown</h1>
     <output id="live-status" aria-live="polite">Connecting…</output>
+    <button id="live-checkpoint" disabled>Save to Git</button>
     <button id="live-download" hidden>Download draft</button>
+    <button id="live-discard-stale" hidden>Discard superseded server draft</button>
     <button id="live-reset" hidden>Discard draft</button>
     <a href="?mode=markdown">Standard editor</a>
   </header>
-  <p>Changes save automatically. Use the standard editor for properties and private sections, which are omitted here.</p>
+  <p>The server saves drafts as you type. Save to Git to update the published page now. While this editor is open, it also publishes after two idle minutes or 15 minutes of typing. Use the standard editor for properties and private sections.</p>
   <small id="live-peers"></small>
   <div class="live-sheet">
     <textarea id="live-body" aria-label="Shared Markdown body" readonly autocomplete="off"></textarea>
     <div id="live-layer" aria-hidden="true"></div>
   </div>
 </section>
-<script type="module" src="{{ url_for('static', filename='js/live-edit.mjs') }}"></script>
+<script type="module" src="{{ url_for('static', filename='js/live-edit.mjs') }}?v=2"></script>
 {% endblock %}

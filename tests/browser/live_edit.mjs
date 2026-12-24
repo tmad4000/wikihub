@@ -41,13 +41,13 @@ try {
   }
   await replace(b, 3, 6, 'RIGHT');
   await replace(a, 1, 5, 'LEFT');
-  await a.waitForFunction(() => document.querySelector('output#live-status').textContent === 'Saved to Git');
+  await a.waitForFunction(() => document.querySelector('output#live-status').textContent === 'Draft saved on server');
   await b.context().setOffline(false);
   for (const tab of [a,b]) {
     await tab.waitForFunction(() => {
       const text = document.querySelector('#live-body').value;
       return text.includes('LEFT') && text.includes('RIGHT') &&
-        document.querySelector('#live-status').textContent === 'Saved to Git';
+        document.querySelector('#live-status').textContent === 'Draft saved on server';
     });
   }
   const saved = await a.locator('#live-body').inputValue();
@@ -56,6 +56,11 @@ try {
   await a.reload();
   await a.waitForSelector('#live-body:read-write');
   assert.equal(await a.locator('#live-body').inputValue(), saved);
+  await a.locator('#live-checkpoint').click();
+  for (const tab of [a,b]) {
+    await tab.waitForFunction(() => document.querySelector('output#live-status').textContent === 'Saved to Git');
+  }
+  assert.equal(await b.locator('#live-body').inputValue(), saved);
   if (process.env.SCREENSHOT) await a.screenshot({path:process.env.SCREENSHOT});
   assert.deepEqual(errors, []);
   console.log('Live editing, presence, offline overlap and reload passed');

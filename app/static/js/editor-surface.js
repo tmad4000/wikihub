@@ -1033,6 +1033,10 @@
             window.location.href = '/@' + editorConfig.owner + '/' + editorConfig.slug + '/' + targetPath.replace(/\.md$/, '').split('/').map(encodeURIComponent).join('/');
             return;
           }
+          if (response.status === 409 && data.reason === 'live_draft') {
+            setBanner(data.message, [], 'conflict');
+            return;
+          }
           if (response.status === 409 && data.reason === 'private_bands') {
             // The owner's private sections overlap this edit; the server saved it
             // as a suggestion instead of writing (nothing is lost).

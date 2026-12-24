@@ -8,6 +8,8 @@ const layer = document.querySelector('#live-layer');
 const download = document.querySelector('#live-download');
 const client = crypto.randomUUID().replaceAll('-', '');
 const key = 'wikihub:live:' + page + ':' + actor;
+const publish = document.querySelector('#live-checkpoint');
+let checkpoint = false;
 let lastSend = 0;
 let replica, rev, timer, busy = false, stopped = false, composing = false;
 let failures = 0, people = {}, dirty = false, storage = true;
@@ -24,6 +26,7 @@ function draft() {
 function stop(message) {
   stopped = true;
   field.readOnly = true;
+  publish.disabled = true;
   status.textContent = message;
   peers.replaceChildren();
   layer.replaceChildren();
@@ -76,23 +79,43 @@ async function sync() {
   busy = true;
   lastSend = performance.now();
   const pending = replica?.send();
+  const requested = checkpoint && !!replica && !replica.buffer;
   if (pending) draft(); // persist the operation id before the request leaves
   const cursor = !replica?.buffer && document.activeElement === field ?
     [...field.value.slice(0,field.selectionEnd)].length : null;
   try {
     const res = await fetch(location.href, {
       method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRFToken':csrf},
-      body: JSON.stringify({client, actor, rev, cursor, ...pending}),
+      body: JSON.stringify({client, actor, rev, cursor, defer: true, checkpoint: requested, ...pending}),
       signal: AbortSignal.timeout(12000),
     });
     if (res.status === 409) {
+      const {error, recovery, recoveryRev} = await res.json();
+      if (error === 'superseded' && typeof recovery === 'string' && !dirty) {
+        stop('The page changed outside this session. Download the retained draft to compare it with Git.');
+        field.value = recovery;
+        download.hidden = false;
+        const discard = document.querySelector('#live-discard-stale');
+        discard.hidden = false;
+        discard.onclick = async () => {
+          if (!confirm('Discard this server draft for all editors? Save a copy first.')) return;
+          const response = await fetch(location.href, {
+            method: 'POST', headers: {'Content-Type':'application/json', 'X-CSRFToken':csrf},
+            body: JSON.stringify({client, actor, discardStale: recoveryRev}),
+          });
+          if (response.status === 409 && (await response.json()).error === 'external') location.reload();
+          else status.textContent = 'Could not discard this version. Reload and check the latest draft.';
+        };
+        return;
+      }
+      if (error === 'encrypted') return stop('Use the standard editor for encrypted sections.');
+      if (error === 'superseded') return stop('The saved page or permissions changed. The server retained the earlier draft for review.');
       if (replica && !dirty && !composing) {
         field.readOnly = true;
         replica = rev = undefined;
         status.textContent = 'Refreshing…';
         return;
       }
-      const {error} = await res.json();
       return stop({
         private_bands: 'Private section conflict. Download your draft before reloading.',
         frontmatter: 'Properties are protected. Download your draft before reloading.',
@@ -139,7 +162,9 @@ async function sync() {
     people = result.peers;
     draft();
     paint();
-    status.textContent = dirty ? 'Saving…' : 'Saved to Git';
+    if (requested && !result.pending && !dirty) checkpoint = false;
+    publish.disabled = !(dirty || result.pending);
+    status.textContent = dirty ? 'Saving…' : result.pending ? 'Draft saved on server' : 'Saved to Git';
   } catch {
     failures++;
     status.textContent = dirty ? 'Offline · unsaved changes' : 'Reconnecting…';
@@ -151,6 +176,7 @@ async function sync() {
 
 function changed() {
   draft();
+  publish.disabled = false;
   status.textContent = storage ? 'Saving…' : 'Saving… · local recovery unavailable';
   paint();
   if (!busy && !failures) {
@@ -158,6 +184,12 @@ function changed() {
     timer = setTimeout(sync, Math.max(0, Math.min(100, 300 - (performance.now() - lastSend))));
   }
 }
+publish.onclick = () => {
+  if (stopped || !replica) return;
+  checkpoint = true;
+  status.textContent = 'Saving to Git…';
+  schedule(0);
+};
 let priorSelection;
 field.addEventListener('input', () => {
   replica.input(field.value, [...field.value.slice(0, field.selectionEnd)].length, priorSelection);
@@ -175,6 +207,7 @@ function history(event, redo) {
 }
 field.addEventListener('keydown', e => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  if (e.key.toLowerCase() === 's') { e.preventDefault(); publish.click(); }
   if (e.key.toLowerCase() === 'z') history(e, e.shiftKey);
   if (e.key.toLowerCase() === 'y') history(e, true);
 });

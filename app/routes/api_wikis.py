@@ -1309,6 +1309,10 @@ def replace_page(owner, slug, page_path):
             return {"error": "forbidden", "message": "You need edit access to this page"}, 403
 
     # optimistic locking: reject if client's ETag doesn't match current content_hash
+    from app.models import LiveDraft
+    if db.session.get(LiveDraft, page.id):
+        return {"error": "conflict", "reason": "live_draft",
+                "message": "Open Edit live and save the shared draft to Git first."}, 409
     if_match = request.headers.get("If-Match")
     if if_match:
         expected = if_match.strip().strip('"')
@@ -1394,6 +1398,10 @@ def _apply_page_patch(owner, slug, page_path, data):
             return {"error": "forbidden", "message": "You need edit access to this page"}, 403
 
     # optimistic locking: reject if client's ETag doesn't match current content_hash
+    from app.models import LiveDraft
+    if db.session.get(LiveDraft, page.id):
+        return {"error": "conflict", "reason": "live_draft",
+                "message": "Open Edit live and save the shared draft to Git first."}, 409
     if_match = request.headers.get("If-Match")
     if if_match:
         expected = if_match.strip().strip('"')

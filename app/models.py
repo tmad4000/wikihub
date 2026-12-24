@@ -627,3 +627,13 @@ class PageAnnotation(db.Model):
         db.UniqueConstraint("author_id", "request_id", name="uq_page_annotations_author_request"),
         db.Index("ix_page_annotations_page", "wiki_id", "page_path", "created_at", "id"),
     )
+
+
+class LiveDraft(db.Model):
+    """Only the editable projection, tied to a page revision and its access rules."""
+    __tablename__ = "live_drafts"
+
+    page_id = db.Column(db.Integer, db.ForeignKey("pages.id", ondelete="CASCADE"), primary_key=True)
+    base_hash = db.Column(db.String(64), nullable=False)
+    scope = db.Column(db.String(64), nullable=False)
+    payload = db.Column(db.JSON, nullable=False)

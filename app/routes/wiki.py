@@ -2640,6 +2640,11 @@ def edit_page(username, slug, page_path):
         return render_template("live_edit.html", owner=owner, wiki=wiki, page=page)
 
     if request.method == "POST":
+        if page:
+            from app.models import LiveDraft
+            page = Page.query.filter_by(id=page.id, wiki_id=wiki.id, path=file_path).populate_existing().with_for_update().first_or_404()
+            if db.session.get(LiveDraft, page.id):
+                return "Open Edit live and save the shared draft to Git first.", 409
         content = request.form.get("content", "")
         new_path = request.form.get("path", "").strip()
         if new_path and not new_path.endswith(".md"):

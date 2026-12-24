@@ -1,6 +1,6 @@
 """Live Markdown body editing on the existing CSRF-protected editor.
 
-The server orders operations by Git CAS. A stale client receives the intervening
+Page locks order operations. Git CAS protects publication. A stale client receives the intervening
 operations, transforms its pending edits and retries. A revision is an opaque
 random capability for a particular position in the short replay window, never
 a substitute for checking current permissions.
@@ -24,7 +24,7 @@ from app.git_sync import (
     _apply_repo_changes_once, _git_bytes, _head_commit, _repo_path,
     _repo_write_lock, update_mirror_page,
 )
-from app.models import Page
+from app.models import LiveDraft, Page
 from app.private_bands import PrivateBandConflict, merge_into_bands
 from app.wiki_ops import load_acl_rules, refresh_wikilinks_for_page, update_page_metadata
 
@@ -113,6 +113,16 @@ def _conflict(reason):
     return jsonify(error=reason), 409
 
 
+def _publishable(full, prefix, body):
+    submitted = prefix + body
+    if len(submitted.encode()) > 1_000_000:
+        abort(413)
+    candidate = merge_into_bands(full, submitted)
+    if content_for_viewer(candidate, viewer_is_owner=False) != submitted:
+        raise PrivateBandConflict("Shared view changed")
+    return candidate
+
+
 def sync(owner, wiki, page):
     if not page or not request.is_json:
         abort(404)
@@ -175,6 +185,36 @@ def sync(owner, wiki, page):
 
         shared = content_for_viewer(full, viewer_is_owner=False)
         prefix, body = _split_frontmatter_raw(shared)
+        # Recheck both the Git version and the permission scope on every request.
+        # A checkpoint that reached Git before a worker died can be reconciled
+        # with its journal. Never replay a draft across an unrelated push.
+        draft = db.session.get(LiveDraft, page.id, populate_existing=True)
+        if draft and (draft.scope != scope or draft.base_hash != digest):
+            if (draft.scope == scope and room.get("previous") == draft.base_hash
+                    and room.get("rev") == draft.payload["room"]["rev"]
+                    and room["hash"] == digest):
+                db.session.delete(draft)
+                draft = None
+            elif owner_edit:
+                # Never expose the previous scope to a new grantee or publish
+                # over an external change. Let the owner export and resolve it.
+                saved_rev = draft.payload["room"]["rev"]
+                if data.get("discardStale") == saved_rev:
+                    db.session.delete(draft)
+                    db.session.commit()
+                    return _conflict("external")
+                response = jsonify(error="superseded", recovery=draft.payload["body"],
+                                   recoveryRev=saved_rev)
+                response.headers["Cache-Control"] = "private, no-store"
+                return response, 409
+            else:
+                return _conflict("superseded")
+        if "```wikihub-encrypted" in shared:
+            return _conflict("encrypted")
+        if draft:
+            room = draft.payload["room"]
+            body = draft.payload["body"]
+            reset = False
         normalized = body.replace('\r\n', '\n').replace('\r', '\n')
         base = data.get('rev')
         log = room['log']
@@ -205,16 +245,13 @@ def sync(owner, wiki, page):
         if not stale and 'op' in data:
             op = data['op']
             edited = _apply(body, op)
-            submitted = prefix + edited
+            if "```wikihub-encrypted" in edited:
+                return _conflict("encrypted")
             try:
-                if len(submitted.encode()) > 1_000_000:
-                    abort(413)
-                candidate = merge_into_bands(full, submitted)
+                candidate = _publishable(full, prefix, edited)
             except UnicodeError:
                 abort(400)
             except PrivateBandConflict:
-                return _conflict('private_bands')
-            if content_for_viewer(candidate, viewer_is_owner=False) != submitted:
                 return _conflict('private_bands')
             if (_split_frontmatter_raw(candidate)[0] != _split_frontmatter_raw(full)[0]
                     or parse_markdown_document(candidate)[0] != metadata):
@@ -232,19 +269,48 @@ def sync(owner, wiki, page):
             for peer in peers.values():
                 peer['cursor'] = _cursor_after(peer['cursor'], op)
             normalized = edited.replace('\r\n', '\n').replace('\r', '\n')
-            if candidate != full:
-                _index(page, candidate)
-            _store(file, room)
-            if candidate != full:
-                result = _apply_repo_changes_once(
-                    repo, [dict(action='write', path=path, content=candidate)],
-                    f'Live edit {path}', actor or 'anonymous', f'{actor or "anon"}@wikihub',
-                    expected_head=head,
-                )
-                if not result:
-                    db.session.rollback()
+            if not draft:
+                draft = LiveDraft(page_id=page.id, scope=scope, base_hash=digest)
+                db.session.add(draft)
+            previous = draft.payload or {}
+            draft.payload = dict(room=room, body=edited, first=previous.get('first', now),
+                                 last=now, author=actor or 'anonymous')
+
+        # Acknowledgements follow the database commit below. Polls may publish
+        # a due checkpoint, including the first authorized join after a crash.
+        published = False
+        if draft:
+            payload = draft.payload
+            due = now - payload['last'] >= 120 or now - payload['first'] >= 900
+            requested = not stale and base is not None and (
+                data.get('checkpoint') is True or ('op' in data and data.get('defer') is not True))
+            if due or requested:
+                try:
+                    candidate = _publishable(full, prefix, payload['body'])
+                except PrivateBandConflict:
+                    return _conflict('private_bands')
+                if _digest(candidate) != room['hash']:
                     return _conflict('external')
-                update_mirror_page(username, slug, path, rules)
+                if candidate != full:
+                    _index(page, candidate)
+                _store(file, room)
+                if candidate != full:
+                    author = payload['author']
+                    result = _apply_repo_changes_once(
+                        repo, [dict(action='write', path=path, content=candidate)],
+                        f'Live edit {path}', author, f'{author}@wikihub',
+                        expected_head=head,
+                    )
+                    if not result:
+                        db.session.rollback()
+                        return _conflict('external')
+                    update_mirror_page(username, slug, path, rules)
+                if draft in db.session.new:
+                    db.session.expunge(draft)
+                else:
+                    db.session.delete(draft)
+                draft = None
+                published = True
         cursor = data.get('cursor')
         if stale:
             cursor = peers.get(client, {}).get('cursor')
@@ -257,6 +323,7 @@ def sync(owner, wiki, page):
         db.session.commit()
         peers.pop(client)
         response = jsonify(rev=room['rev'], changes=changes, peers=peers,
+                           pending=draft is not None, checkpointed=published,
                            body=normalized if base is None else None)
         response.headers['Cache-Control'] = 'private, no-store'
         return response

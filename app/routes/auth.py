@@ -180,26 +180,20 @@ def _auth_callback_url(endpoint):
 
 
 def _google_userinfo_from_token(client, token):
-    userinfo = token.get("userinfo") or {}
-    if userinfo:
-        return userinfo
-
-    for getter in (
-        lambda: client.parse_id_token(token),
-        lambda: client.userinfo(token=token),
-        lambda: client.userinfo(),
-    ):
-        try:
-            value = getter()
-        except Exception:
-            continue
-        if not value:
-            continue
+    # Authlib validates the OIDC response before this lookup. Never fall back
+    # to another session's credentials when this exchange has no access token.
+    profile = token.get("userinfo")
+    if isinstance(profile, dict) and profile.get("sub"):
+        return profile
+    if not token.get("access_token"):
+        return {}
+    try:
+        value = client.userinfo(token=token)
         if hasattr(value, "json"):
             value = value.json()
-        if value:
-            return value
-    return {}
+    except Exception:
+        return {}
+    return value if isinstance(value, dict) and value.get("sub") else {}
 
 
 def _google_oauth_context_from_request():
