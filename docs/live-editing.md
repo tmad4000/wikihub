@@ -36,7 +36,7 @@ The browser uses the existing CSRF-protected edit form URL with
 `?mode=live`. The standard Milkdown editor remains available. The earlier
 wikihub-w0s4 proposal involved a new WebSocket service and a rich-text document
 format. This implementation uses operational transformation on Markdown source
-and the existing Flask workers. It needs no new services, migrations or packages.
+and the existing Flask workers. The draft table is the only required migration. The app uses the existing services and packages.
 
 * Positions count Unicode scalars. Each operation consumes the entire previous
   body using positive retains, negative deletes and literal inserts. Retained

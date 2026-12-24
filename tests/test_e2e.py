@@ -11900,6 +11900,28 @@ def test_curation_migration_preserves_app_owner():
                             WHERE n.nspname = 'public'
                               AND c.relname IN ('users', 'curation_judgements', 'curation_judgements_id_seq')""")
             owners = dict(cur.fetchall())
+
+            # Reuse this disposable database and distinct app role. A repeated
+            # migration must retain unpublished work and permit app writes.
+            with open(os.path.join(os.path.dirname(migration_path), "2026-12-24_live_drafts.sql"),
+                      encoding="utf-8") as fh:
+                live_sql = fh.read()
+            cur.execute("CREATE TABLE public.pages (id integer PRIMARY KEY)")
+            cur.execute(sql.SQL("ALTER TABLE public.pages OWNER TO {}").format(sql.Identifier(app_role)))
+            cur.execute(live_sql)
+            cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(app_role)))
+            cur.execute("INSERT INTO public.pages VALUES (1)")
+            cur.execute("INSERT INTO public.live_drafts VALUES (1, 'base', 'scope', '{}')")
+            cur.execute("RESET ROLE")
+            cur.execute(live_sql)
+            cur.execute("SELECT tableowner FROM pg_tables WHERE schemaname='public' AND tablename='live_drafts'")
+            assert cur.fetchone() == (app_role,)
+            cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(app_role)))
+            cur.execute("SELECT base_hash FROM public.live_drafts WHERE page_id=1")
+            assert cur.fetchone() == ("base",)
+            cur.execute("DELETE FROM public.pages WHERE id=1")
+            cur.execute("SELECT count(*) FROM public.live_drafts")
+            assert cur.fetchone() == (0,)
         conn.commit()
         assert owners == {"users": app_role, "curation_judgements": app_role,
                           "curation_judgements_id_seq": app_role}, owners
@@ -14382,7 +14404,7 @@ def run_all():
             ("curation wiki/page/positive scopes + export (wikihub-f3b7)", lambda: test_curation_wiki_page_and_positive_scopes(app, client, key)),
             ("curation never reaches denied responses; survives reindex (wikihub-f3b7)", lambda: test_curation_never_reaches_denied_responses_and_survives_reindex(app, client, key)),
             ("curation migration matches model (wikihub-f3b7)", test_curation_migration_matches_model),
-            ("curation migration preserves app owner (wikihub-f3b7)", test_curation_migration_preserves_app_owner),
+            ("curation and live draft migrations preserve app ownership (wikihub-f3b7)", test_curation_migration_preserves_app_owner),
             ("private wiki metadata never leaks (plan 3d)", lambda: test_private_wiki_metadata_never_leaks(app, client, key)),
             ("F5 user search is not an email oracle (wikihub-x77k)", lambda: test_user_search_is_not_an_email_oracle(app, client, key)),
             ("F6 unlisted pages not in public page list (wikihub-mnjc)", lambda: test_unlisted_pages_not_in_public_page_list(app, client, key)),

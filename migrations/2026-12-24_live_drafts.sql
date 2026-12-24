@@ -1,4 +1,6 @@
 -- Private live editor recovery. Only acknowledged, unpublished drafts use this table.
+-- On the production host, from the release checkout:
+-- sudo -u postgres psql -X -v ON_ERROR_STOP=1 --single-transaction -d wikihub -f migrations/2026-12-24_live_drafts.sql
 CREATE TABLE IF NOT EXISTS public.live_drafts (
     page_id integer PRIMARY KEY REFERENCES public.pages(id) ON DELETE CASCADE,
     base_hash varchar(64) NOT NULL,

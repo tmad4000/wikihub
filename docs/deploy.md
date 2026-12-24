@@ -227,6 +227,12 @@ operator assertion, so the HTTPS check above is required before activation.
 
 ## DB migrations
 
+Before the first release with [Live Markdown](live-editing.md), apply
+`migrations/2026-12-24_live_drafts.sql` in one transaction. Check that
+`public.live_drafts` and `public.pages` have the same owner before restarting WikiHub.
+The migration preserves existing drafts when you run it again. Leave the table
+in place on rollback so that you can recover unpublished edits.
+
 There is no Alembic. `db.create_all()` creates missing tables on app startup but
 does not alter existing tables or constraints. Put production DDL in an
 idempotent, dated `migrations/*.sql` file and apply that checked-in file:
