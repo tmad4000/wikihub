@@ -688,6 +688,13 @@ be merged around the owner's private sections, the API answers 409
 `{"error":"conflict","reason":"private_bands"}` and saves the edit as a
 suggestion. Private sections are not a place for secrets.
 
+## encrypted sections
+
+A fenced `wikihub-encrypted` block holds ciphertext that only a passphrase
+opens, in the reader's browser. Preserve these blocks byte for byte when you
+edit a page. WikiHub cannot decrypt them or recover a passphrase. People create
+them with **Encrypted section** in the web editor.
+
 ## discovery
 
 - `/llms.txt` — site-wide index

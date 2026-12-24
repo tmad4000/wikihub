@@ -9,7 +9,7 @@
       initial_mode    "visual" | "markdown" (server-side ?mode= hint; the
                       script may still switch per stored preference / probe)
     The textarea is the source of truth the form submits. -#}
-{%- set editor_asset_v = "k7k5-1" -%}
+{%- set editor_asset_v = "vha-1" -%}
 {%- if not initial_mode -%}
 {%- set initial_mode = 'markdown' if request.args.get('mode') == 'markdown' else 'visual' -%}
 {%- endif -%}
@@ -79,6 +79,7 @@
   <div class="editor-statusbar">
     <span id="editor-mode-label">{{ 'Visual' if initial_mode == 'visual' else 'Markdown' }}</span>{% if is_owner %}
     <span title="Markdown tab: Cmd/Ctrl+Shift+P wraps lines in a private section (only you can see it)">⌘⇧P private</span>{% endif %}
+    <button type="button" class="encrypt-section-btn" id="encrypt-section-btn" title="Add or edit a section that only opens with a passphrase">Encrypted section</button>
     <span class="status-pill" id="save-status">Ready</span>
     <span id="line-count"></span>
   </div>

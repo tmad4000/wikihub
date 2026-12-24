@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Iterable
 
@@ -352,3 +353,40 @@ def band_wikilink_targets(content):
         return set()
     public_targets = set(extract_wikilinks(strip_private_bands(content)))
     return all_targets - public_targets
+
+
+# Encrypted sections (wikihub-vha, docs/encrypted-sections.md): a fenced block
+# holding one line of JSON ciphertext. Encryption happens in the browser; the
+# server never has the passphrase or the text.
+ENCRYPTED_FENCE_INFO = "wikihub-encrypted"
+_ENCRYPTED_BLOCK_RE = re.compile(
+    r"^```" + ENCRYPTED_FENCE_INFO + r"[ \t]*\r?\n.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def parse_encrypted_block(text):
+    """The validated v1 fields of an encrypted section, or None when the text
+    is not one (it then renders as an ordinary code block)."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("v") != 1:
+        return None
+    if type(data.get("iter")) is not int or not 100_000 <= data["iter"] <= 5_000_000:
+        return None
+    for key in ("salt", "iv", "ct"):
+        if not isinstance(data.get(key), str) or not _B64URL_RE.fullmatch(data[key]):
+            return None
+    hint = data.get("hint", "")
+    if not isinstance(hint, str):
+        return None
+    block = {"v": 1, "iter": data["iter"], "salt": data["salt"], "iv": data["iv"], "ct": data["ct"]}
+    if hint:
+        block["hint"] = hint[:80]
+    return block
+
+
+def strip_encrypted_blocks(content):
+    """Drop encrypted sections from text headed for excerpts and search."""
+    return _ENCRYPTED_BLOCK_RE.sub("", content) if content else content

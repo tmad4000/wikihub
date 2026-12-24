@@ -11730,6 +11730,44 @@ def _band_fixture(client, api_key):
     return h
 
 
+def test_encrypted_sections(client, api_key):
+    """Ciphertext blocks render as a sandboxed locked frame, round-trip byte for
+    byte, stay out of search, and malformed ones stay plain code (wikihub-vha).
+    The browser half is tests/browser/encrypted_section.mjs."""
+    import html as _html
+    from urllib.parse import unquote as _unquote
+    h = {"Authorization": f"Bearer {api_key}"}
+    r = _band_req(client, "post", "/api/v1/wikis", json={"slug": "encrypted", "title": "Encrypted"}, headers=h)
+    assert r.status_code == 201, r.data
+    hint = 'Budget "><script>x</script> $a$'
+    block = {"v": 1, "hint": hint, "iter": 600000, "salt": "c2FsdHNhbHRzYWx0c2FsdA", "iv": "aXZpdml2aXZpdml2", "ct": "CIPHERTOKEN_abc-123"}
+    fence = "```wikihub-encrypted\n" + json.dumps(block) + "\n```\n"
+    bad = "```wikihub-encrypted\n" + json.dumps({**block, "iter": 1, "ct": "BADTOKEN"}) + "\n```\n"
+    deep = "```wikihub-encrypted\n" + "[" * 100000 + "\n```\n"
+    content = "# Locked\n\nvisible intro\n\n" + fence + "\nvisible outro\n\n" + bad + "\n" + deep
+    r = _band_req(client, "post", "/api/v1/wikis/agent1/encrypted/pages",
+                  json={"path": "p.md", "content": content, "visibility": "public"}, headers=h)
+    assert r.status_code == 201, r.data
+    anon = client.application.test_client()
+    body = _band_req(anon, "get", "/@agent1/encrypted/p").get_data(as_text=True)
+    frames = re.findall(r'<iframe class="encrypted-section-frame"[^>]*>', body)
+    assert len(frames) == 1, f"one valid block, got {len(frames)}"
+    assert "allow-same-origin" not in frames[0] and 'sandbox="allow-scripts' in frames[0], frames[0]
+    src = _html.unescape(re.search(r'src="([^"]+)"', frames[0]).group(1))
+    path, fragment = src.split("#", 1)
+    assert json.loads(_unquote(fragment)) == block, "frame must receive the block unchanged"
+    assert "<script>x</script>" not in body, "hint must be escaped"
+    assert "BADTOKEN" in body, "malformed block stays an ordinary code block"
+    frame = _band_req(anon, "get", path)
+    page = frame.get_data(as_text=True)
+    assert frame.status_code == 200 and "default-src 'none'" in page and "connect-src" not in page
+    data = _band_req(client, "get", "/api/v1/wikis/agent1/encrypted/pages/p.md", headers=h).get_json()
+    assert fence in data["content"], "stored block must round-trip byte for byte"
+    assert "CIPHERTOKEN" not in (data["excerpt"] or "") and "Budget" not in (data["excerpt"] or ""), data["excerpt"]
+    hits = _band_req(client, "get", "/api/v1/search?q=CIPHERTOKEN_abc", headers=h).get_json()["results"]
+    assert hits == [], hits
+
+
 def test_private_bands_owner_render(client, api_key):
     _band_fixture(client, api_key)
     owner = _band_browser(client.application, api_key)
@@ -13781,6 +13819,7 @@ def run_all():
             ("global activity rows avoid nested anchors", lambda: test_global_activity_rows_do_not_nest_anchors(client, key)),
             ("global activity pagination", lambda: test_activity_pagination(client, key)),
             ("anonymous search total filters normalized plumbing", lambda: test_anonymous_search_total_filters_normalized_plumbing(client, key)),
+            ("encrypted sections: locked frame, round-trip, no search leak (wikihub-vha)", lambda: test_encrypted_sections(client, key)),
             ("private bands: owner render + label (wikihub-oorq)", lambda: test_private_bands_owner_render(client, key)),
             ("private bands: anon reader surfaces stripped", lambda: test_private_bands_anon_reader_surfaces(client, key)),
             ("private bands: search + excerpt band-free", lambda: test_private_bands_search_and_excerpt(client, key)),

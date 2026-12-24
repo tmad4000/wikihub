@@ -134,6 +134,9 @@ curl -X POST {{ request.host_url }}api/v1/auth/magic-link \
   <h2 id="private-sections">Private sections</h2>
   <p>Wrap lines in <code>&lt;!-- private --&gt;</code> … <code>&lt;!-- /private --&gt;</code> to keep them visible only to the wiki owner; they are removed for everyone else, including ACL grantees, search, excerpts, history, clones, and exports. Put each marker on its own line. Markers inside code blocks are literal, and an unclosed band is private to the end of the file. If a non-owner edit cannot be merged around the owner's private sections, the API answers <code>409</code> with <code>"reason": "private_bands"</code> and saves the edit as a suggestion. Private sections are as private as a private page; secrets belong in a password manager.</p>
 
+  <h2 id="encrypted-sections">Encrypted sections</h2>
+  <p>A fenced <code>wikihub-encrypted</code> block holds ciphertext that only a passphrase opens, in the reader's browser. Preserve these blocks byte for byte when you edit a page. WikiHub cannot decrypt them or recover a passphrase. People create them with <strong>Encrypted section</strong> in the web editor.</p>
+
   <h2>Custom domains</h2>
   <p>Wiki owners manage external hostnames through authenticated REST endpoints. Creating a hostname returns its TXT verification record and DNS target; verification proves ownership before an operator activates one canonical hostname after HTTPS is ready. Custom domains serve public readers, while authenticated reads stay on <code>*.wikihub.md</code> to preserve session and ACL access.</p>
   <div class="code-block"><pre>GET|POST /api/v1/wikis/{owner}/{slug}/custom-domains

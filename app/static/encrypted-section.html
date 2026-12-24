@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Encrypted sections (wikihub-vha). See docs/encrypted-sections.md.
+     This frame is the ONLY place a passphrase or decrypted text exists. It is
+     embedded with sandbox="allow-scripts ..." and NO allow-same-origin, so
+     page scripts (comments, Ask, analytics, CDN) cannot read it, and this CSP
+     gives it no network access. Never add a connect/img/font source here, and
+     only ever write decrypted text with textContent. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Encrypted section</title>
+<style>
+:root { color-scheme: dark; --bg:#191714; --field:#0f0e0c; --ink:#e8e0d4; --soft:#b8ad9e; --line:rgba(200,180,150,.25); --accent:#d4a04a; --on:#0f0e0c; --bad:#d88c75; }
+:root[data-theme="light"] { color-scheme: light; --bg:#f4e9d4; --field:#fbf5e8; --ink:#2a1d0e; --soft:#574532; --line:rgba(87,69,50,.35); --accent:#8a5a0c; --on:#fff; --bad:#9c3216; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: transparent; }
+body { font: 15px/1.6 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); }
+#box { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
+[hidden] { display: none !important; }
+.head { font-size: 14px; font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.row input { flex: 1 1 180px; }
+label { display: block; font-size: 13px; color: var(--soft); margin: 10px 0 4px; }
+input, textarea, select { width: 100%; min-width: 0; font: inherit; font-size: 16px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 4px; padding: 7px 9px; }
+textarea { min-height: 150px; resize: vertical; }
+button { font: inherit; font-size: 14px; font-weight: 600; min-height: 38px; padding: 6px 14px; border-radius: 4px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on); }
+button:disabled { opacity: .6; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.msg { font-size: 13px; color: var(--bad); margin-top: 8px; }
+.msg:empty { display: none; }
+.note { font-size: 13px; color: var(--soft); margin: 10px 0; }
+#text { overflow-wrap: anywhere; margin: 4px 0 12px; }
+#text > :first-child { margin-top: 0; }
+#text p, #text ul, #text pre, #text h3 { margin: 0 0 10px; }
+#text h3 { font-size: 16px; }
+#text ul { padding-left: 22px; }
+#text pre { white-space: pre-wrap; background: var(--field); padding: 10px; border-radius: 4px; }
+#text a { color: var(--accent); }
+code, pre { font-family: "IBM Plex Mono", Menlo, monospace; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="reader" hidden>
+    <div class="head" id="r-head"></div>
+    <div id="locked">
+      <div class="row">
+        <input id="r-pass" type="password" aria-label="Passphrase" placeholder="Passphrase" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button id="r-open" class="primary" type="button">Unlock</button>
+      </div>
+    </div>
+    <div id="open" hidden>
+      <div id="text"></div>
+      <button id="r-lock" type="button">Lock</button>
+    </div>
+    <div class="msg" id="r-msg" role="alert"></div>
+  </div>
+
+  <div id="compose" hidden>
+    <div class="head">Encrypted section</div>
+    <div id="c-pick-wrap" hidden>
+      <label for="c-pick">Section</label>
+      <select id="c-pick"></select>
+    </div>
+    <div id="c-unlock" hidden>
+      <label for="c-old">Passphrase for this section</label>
+      <div class="row">
+        <input id="c-old" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button id="c-open" class="primary" type="button">Unlock to edit</button>
+      </div>
+    </div>
+    <div id="c-form">
+      <label for="c-text">Text to encrypt</label>
+      <textarea id="c-text" autocomplete="off"></textarea>
+      <label for="c-hint">Label (not encrypted, anyone who can read the page sees it)</label>
+      <input id="c-hint" maxlength="80" autocomplete="off" placeholder="Optional">
+      <label for="c-pass" id="c-pass-label">Passphrase (at least 12 characters)</label>
+      <input id="c-pass" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <label for="c-again">Repeat passphrase</label>
+      <input id="c-again" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <p class="note">WikiHub cannot recover a lost passphrase. Text you already saved unencrypted on this page stays in its history.</p>
+    </div>
+    <div class="msg" id="c-msg" role="alert"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="c-save" class="primary" type="button">Encrypt and insert</button>
+      <button id="c-cancel" type="button">Cancel</button>
+    </div>
+  </div>
+  <div class="msg" id="fatal" role="alert"></div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var ITER = 600000, MIN_ITER = 100000, MAX_ITER = 5000000, MIN_PASS = 12, MAX_TEXT = 100000;
+  var $ = function (id) { return document.getElementById(id); };
+  var enc = new TextEncoder();
+
+  // ---- format v1 (docs/encrypted-sections.md) -----------------------------
+  function b64(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function unb64(s) {
+    var raw = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function aad(iter) { return enc.encode('wikihub-encrypted:v1:PBKDF2-SHA256:' + iter + ':A256GCM'); }
+  function derive(pass, salt, iter, use) {
+    return crypto.subtle.importKey('raw', enc.encode(pass.normalize('NFKC')), 'PBKDF2', false, ['deriveKey'])
+      .then(function (k) {
+        return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: iter },
+          k, { name: 'AES-GCM', length: 256 }, false, [use]);
+      });
+  }
+  function encrypt(text, pass, hint) {
+    var salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+    return derive(pass, salt, ITER, 'encrypt').then(function (key) {
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aad(ITER) }, key, enc.encode(text));
+    }).then(function (ct) {
+      var b = { v: 1 };
+      if (hint) b.hint = hint;
+      b.iter = ITER; b.salt = b64(salt); b.iv = b64(iv); b.ct = b64(new Uint8Array(ct));
+      return b;
+    });
+  }
+  function decrypt(b, pass) {
+    if (!b || b.v !== 1 || !(b.iter >= MIN_ITER && b.iter <= MAX_ITER)) return Promise.reject(new Error('format'));
+    return derive(pass, unb64(b.salt), b.iter, 'decrypt').then(function (key) {
+      return crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(b.iv), additionalData: aad(b.iter) }, key, unb64(b.ct));
+    }).then(function (buf) { return new TextDecoder().decode(buf); });
+  }
+
+  // ---- small Markdown subset, built only with DOM text nodes ---------------
+  function inline(parent, src) {
+    var re = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>]+)/g, at = 0, m;
+    while ((m = re.exec(src))) {
+      parent.appendChild(document.createTextNode(src.slice(at, m.index)));
+      var el = document.createElement(m[1] ? 'code' : m[2] ? 'strong' : 'a');
+      el.textContent = m[1] || m[2] || m[3] || m[5];
+      if (el.tagName === 'A') { el.href = m[4] || m[5]; el.target = '_blank'; el.rel = 'noopener noreferrer'; }
+      parent.appendChild(el);
+      at = re.lastIndex;
+    }
+    parent.appendChild(document.createTextNode(src.slice(at)));
+  }
+  function render(root, text) {
+    root.textContent = '';
+    var lines = text.replace(/\r\n?/g, '\n').split('\n'), block = null, kind = '';
+    lines.forEach(function (line) {
+      var m;
+      if (/^```/.test(line)) {
+        if (kind === 'pre') { block = null; kind = ''; }
+        else { block = root.appendChild(document.createElement('pre')); kind = 'pre'; }
+      } else if (kind === 'pre') {
+        block.textContent += (block.textContent ? '\n' : '') + line;
+      } else if (!line.trim()) {
+        block = null; kind = '';
+      } else if ((m = line.match(/^#{1,6}\s+(.*)$/))) {
+        inline(root.appendChild(document.createElement('h3')), m[1]); block = null; kind = '';
+      } else if ((m = line.match(/^\s*[-*]\s+(.*)$/))) {
+        if (kind !== 'ul') { block = root.appendChild(document.createElement('ul')); kind = 'ul'; }
+        inline(block.appendChild(document.createElement('li')), m[1]);
+      } else {
+        if (kind !== 'p') { block = root.appendChild(document.createElement('p')); kind = 'p'; }
+        else block.appendChild(document.createElement('br'));
+        inline(block, line);
+      }
+    });
+  }
+
+  // ---- messages to the page: sizes and ciphertext only ---------------------
+  function send(msg) { msg.wikihubEncrypted = 1; parent.postMessage(msg, '*'); }
+  if (window.ResizeObserver) new ResizeObserver(function () {
+    send({ type: 'height', height: Math.ceil($('box').getBoundingClientRect().height) });
+  }).observe($('box'));
+  function busy(btn, on, label) { btn.disabled = on; btn.textContent = label; }
+  function enterKey(input, btn) {
+    input.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !btn.disabled) { e.preventDefault(); btn.click(); } });
+  }
+  var WRONG = 'That passphrase does not open this section.';
+
+  // ---- reader --------------------------------------------------------------
+  function startReader(b) {
+    $('reader').hidden = false;
+    $('r-head').textContent = 'Encrypted section' + (b.hint ? ': ' + b.hint : '');
+    enterKey($('r-pass'), $('r-open'));
+    $('r-open').addEventListener('click', function () {
+      var pass = $('r-pass').value;
+      if (!pass) { $('r-pass').focus(); return; }
+      $('r-msg').textContent = '';
+      busy($('r-open'), true, 'Unlocking…');
+      decrypt(b, pass).then(function (text) {
+        $('r-pass').value = '';
+        render($('text'), text);
+        $('locked').hidden = true; $('open').hidden = false;
+        $('r-lock').focus({ preventScroll: true });
+      }).catch(function () { $('r-msg').textContent = WRONG; $('r-pass').select(); })
+        .then(function () { busy($('r-open'), false, 'Unlock'); });
+    });
+    $('r-lock').addEventListener('click', function () {
+      $('text').textContent = '';
+      $('open').hidden = true; $('locked').hidden = false; $('r-pass').focus();
+    });
+  }
+
+  // ---- composer (editor dialog) --------------------------------------------
+  function startCompose(blocks, selected) {
+    var index = -1, oldPass = '';
+    $('compose').hidden = false;
+    function choose(i) {
+      index = i; oldPass = '';
+      ['c-old', 'c-text', 'c-pass', 'c-again'].forEach(function (id) { $(id).value = ''; });
+      $('c-msg').textContent = '';
+      $('c-hint').value = i >= 0 ? blocks[i].hint || '' : '';
+      $('c-unlock').hidden = i < 0; $('c-form').hidden = i >= 0; $('c-save').hidden = i >= 0;
+      $('c-save').textContent = i < 0 ? 'Encrypt and insert' : 'Encrypt and replace';
+      $('c-pass-label').textContent = i < 0 ? 'Passphrase (at least 12 characters)' : 'New passphrase (leave empty to keep the current one)';
+      $(i < 0 ? 'c-text' : 'c-old').focus();
+    }
+    if (blocks.length) {
+      $('c-pick-wrap').hidden = false;
+      $('c-pick').appendChild(new Option('New section', '-1'));
+      blocks.forEach(function (b, i) { $('c-pick').appendChild(new Option('Edit ' + (i + 1) + (b.hint ? ': ' + b.hint : ''), String(i))); });
+      $('c-pick').addEventListener('change', function () { choose(Number($('c-pick').value)); });
+    }
+    $('c-pick').value = String(selected);
+    choose(selected);
+    enterKey($('c-old'), $('c-open')); enterKey($('c-again'), $('c-save'));
+    $('c-open').addEventListener('click', function () {
+      var pass = $('c-old').value, at = index;
+      $('c-msg').textContent = '';
+      busy($('c-open'), true, 'Unlocking…');
+      decrypt(blocks[at], pass).then(function (text) {
+        if (at !== index) return;
+        oldPass = pass; $('c-old').value = ''; $('c-text').value = text;
+        $('c-unlock').hidden = true; $('c-form').hidden = false; $('c-save').hidden = false; $('c-text').focus();
+      }).catch(function () { if (at === index) $('c-msg').textContent = WRONG; })
+        .then(function () { busy($('c-open'), false, 'Unlock to edit'); });
+    });
+    $('c-save').addEventListener('click', function () {
+      var text = $('c-text').value, pass = $('c-pass').value, err = '';
+      var keep = oldPass && !pass && !$('c-again').value;
+      if (!text.trim()) err = 'Enter the text to encrypt.';
+      else if (text.length > MAX_TEXT) err = 'Shorten the text to 100,000 characters or fewer.';
+      else if (!keep && pass.length < MIN_PASS) err = 'Use a passphrase of at least 12 characters.';
+      else if (!keep && pass !== $('c-again').value) err = 'The two passphrases do not match.';
+      $('c-msg').textContent = err;
+      if (err) return;
+      if (keep) pass = oldPass;
+      var label = $('c-save').textContent, at = index;
+      $('c-pick').disabled = true;
+      busy($('c-save'), true, 'Encrypting…');
+      encrypt(text, pass, $('c-hint').value.trim()).then(function (b) {
+        // Prove it opens again before the only copy of the text goes away.
+        return decrypt(b, pass).then(function (back) {
+          if (back !== text) throw new Error('verify');
+          send({ type: 'save', index: at, block: b });
+        });
+      }).catch(function () {
+        $('c-msg').textContent = 'Encryption failed in this browser. Nothing was inserted.';
+        $('c-pick').disabled = false; busy($('c-save'), false, label);
+      });
+    });
+    $('c-cancel').addEventListener('click', function () { send({ type: 'cancel' }); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') send({ type: 'cancel' }); });
+  }
+
+  // ---- start ---------------------------------------------------------------
+  var started = false;
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (e.source !== parent || !d || d.wikihubEncrypted !== 1) return;
+    if (d.theme === 'light' || d.theme === 'dark') document.documentElement.dataset.theme = d.theme;
+    if (d.type === 'compose' && !started && crypto.subtle) { started = true; startCompose(d.blocks || [], d.selected == null ? -1 : d.selected); }
+  });
+  if (!window.crypto || !crypto.subtle) {
+    $('fatal').textContent = 'This browser can only open encrypted sections over HTTPS.';
+  } else if (location.hash.length > 1) {
+    started = true;
+    try { startReader(JSON.parse(decodeURIComponent(location.hash.slice(1)))); }
+    catch (_e) { $('fatal').textContent = 'This encrypted section is damaged.'; }
+  }
+  send({ type: 'ready' });
+})();
+</script>
+</body>
+</html>

@@ -282,6 +282,13 @@ inside code blocks are literal; an unclosed band is private to the end of the
 file. Non-owner edits are 3-way merged around the bands; an edit that cannot
 merge is saved as a suggestion instead (HTTP 409).
 
+### Encrypted sections
+
+For text the server must not be able to read, press **Encrypted section** in the
+editor and set a passphrase. The browser encrypts the text before saving, and
+readers unlock it on the page. A lost passphrase cannot be recovered. See
+[docs/encrypted-sections.md](docs/encrypted-sections.md) for limits and the format.
+
 ## Feedback
 
 Send bug reports, feature requests, or praise to `POST /api/v1/feedback`

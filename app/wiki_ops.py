@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 from app import db
 from app.acl import normalize_page_visibility, parse_acl, parse_serve_inline, resolve_visibility
-from app.content_utils import band_wikilink_targets, extract_wikilinks, parse_markdown_document, strip_private_bands
+from app.content_utils import band_wikilink_targets, extract_wikilinks, parse_markdown_document, strip_encrypted_blocks, strip_private_bands
 from app.git_backend import _repo_path, init_wiki_repo
 from app.git_sync import list_files_in_repo, read_file_bytes_from_repo, read_file_from_repo, regenerate_public_mirror, scaffold_wiki, sync_page_to_repo
 from app.models import Page, Wikilink, Wiki, Star, Fork, User, PendingInvite
@@ -114,7 +114,7 @@ def update_page_metadata(page, content, frontmatter=None, content_bytes=None):
     # hover cards, <meta description>, llms-full.txt, explore cards), so it is
     # always built from the band-stripped body. Owners lose full-text hits on
     # private-band words (documented v1 limitation).
-    public_body = strip_private_bands(body) if body else body
+    public_body = strip_encrypted_blocks(strip_private_bands(body)) if body else body
     page.excerpt = _plain_excerpt(public_body) if public_body else ""
     page.search_vector = db.func.to_tsvector("english", f"{page.title or ''} {public_body or ''}")
     return frontmatter, body

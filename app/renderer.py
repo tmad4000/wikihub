@@ -13,8 +13,9 @@ pipeline: markdown-it-py with plugins for:
   - private band stripping (<!-- private -->...<!-- /private -->)
 """
 
+import json
 import re
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from markdown_it import MarkdownIt
 from mdit_py_plugins.footnote import footnote_plugin
@@ -23,8 +24,10 @@ from mdit_py_plugins.amsmath import amsmath_plugin
 from mdit_py_plugins.anchors import anchors_plugin
 
 from app.content_utils import (
+    ENCRYPTED_FENCE_INFO,
     _scan_private_markers,
     _split_frontmatter_raw,
+    parse_encrypted_block,
     parse_markdown_document,
     strip_private_bands,
 )
@@ -344,11 +347,28 @@ def _hardbreak_no_newline_plugin(md):
     md.renderer.rules["softbreak"] = softbreak
 
 
+def _encrypted_section_html(block):
+    """Locked box for one encrypted section (docs/encrypted-sections.md). The
+    ciphertext travels in the URL fragment, which browsers never send. The
+    sandbox must not gain allow-same-origin: it is what keeps the passphrase
+    and decrypted text away from every other script on the page."""
+    payload = quote(json.dumps(block, separators=(",", ":"), ensure_ascii=False), safe="")
+    return (
+        '<div class="encrypted-section"><iframe class="encrypted-section-frame" title="Encrypted section" '
+        'sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" '
+        f'src="/static/encrypted-section.html?v=1#{payload}"></iframe></div>\n'
+    )
+
+
 def _highlight_fence_plugin(md):
     def fence_renderer(tokens, idx, options, env):
         token = tokens[idx]
         parts = (token.info or "").strip().split()
         info = parts[0] if parts else ""
+        if info == ENCRYPTED_FENCE_INFO:
+            block = parse_encrypted_block(token.content)
+            if block is not None:
+                return _encrypted_section_html(block)
         lang_class = f" language-{info}" if info else ""
         content = md.utils.escapeHtml(token.content)
         return f'<pre><code class="hljs{lang_class}">{content}</code></pre>\n'
