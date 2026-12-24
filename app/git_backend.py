@@ -21,7 +21,8 @@ import subprocess
 import sys
 
 import bcrypt
-from flask import Blueprint, request, Response, abort, current_app
+from app.postgres_git import repo_directory
+from flask import Blueprint, request, Response, abort, current_app, g
 
 from app import db
 from app.models import User, ApiKey, UsernameRedirect, utcnow
@@ -33,11 +34,16 @@ HOOK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks
 
 def _repo_path(username, slug, public=False):
     """return filesystem path for a wiki's bare repo."""
-    repos_dir = current_app.config["REPOS_DIR"]
     safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
     safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
     suffix = "-public" if public else ""
-    return os.path.join(repos_dir, safe_user, f"{safe_slug}{suffix}.git")
+    repo = os.path.join(repo_directory(safe_user, safe_slug+suffix), safe_user, f"{safe_slug}{suffix}.git")
+    # PostgreSQL stores Git objects and refs, never local hook files or credentials.
+    # Rebuild the existing app's validation hooks on restored authoritative repos.
+    if (not public and getattr(g, "wiki_checkout", None) is not None and
+            os.path.isdir(repo) and not os.path.isfile(os.path.join(repo, "hooks", "pre-receive"))):
+        _install_hook(repo, safe_user, safe_slug)
+    return repo
 
 
 def _hash_api_key(key):

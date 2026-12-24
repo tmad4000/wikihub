@@ -1000,7 +1000,7 @@ def _folder_index_content(username, slug, folder_path, public=False, *, wiki, ac
     return None, None
 
 
-def _git_history(username, slug, public=False, path=None, limit=50):
+def _git_history(username, slug, public=False, path=None, limit=50, offset=0):
     from app.git_backend import _repo_path
 
     if _is_wikihub_plumbing_path(path):
@@ -1010,10 +1010,9 @@ def _git_history(username, slug, public=False, path=None, limit=50):
     if not os.path.isdir(repo):
         return []
 
-    # use %x00 (NUL) as record separator — cleaner than \x1e with --name-only
     cmd = [
         "git", "-C", repo, "log",
-        f"--max-count={limit}",
+        f"--max-count={limit}", f"--skip={offset}",
         "--format=%H%x1f%an%x1f%aI%x1f%s",
         "--name-only",
     ]
@@ -2668,7 +2667,8 @@ def edit_page(username, slug, page_path):
                     author_id=current_user.id if current_user.is_authenticated else None,
                     author_name=current_user.username if current_user.is_authenticated else "anonymous",
                 )
-                db.session.commit()
+                from app.postgres_git import commit_conflict_proposal
+                commit_conflict_proposal()
                 proposal_url = url_for("wiki.proposal_detail", username=owner.username, slug=wiki.slug, proposal_id=proposal.id)
                 if request.accept_mimetypes.best == "application/json" or request.is_json:
                     return jsonify(error="conflict", reason="private_bands", message=CONFLICT_MESSAGE, proposal_id=proposal.id, proposal_url=proposal_url), 409

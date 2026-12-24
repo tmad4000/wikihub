@@ -45,6 +45,8 @@ from urllib.parse import urlparse
 
 import click
 
+from app.postgres_git import repo_directory, repository_transaction
+
 _URL_RE = re.compile(r"https?://[^\s)\]>\"'<]+", re.IGNORECASE)
 
 DEFAULT_LINK_DENYLIST = ("vccbusiness.com", "ramerlabs.com")
@@ -64,7 +66,6 @@ def _get_user(username):
 
 def purge_user_content(user):
     """Delete all wikis + keys of `user`. Caller commits."""
-    from flask import current_app
     from app import db
     from app.models import ApiKey, Fork, MagicLoginToken, Star, Wiki
     from app.wiki_ops import delete_wiki_repos
@@ -85,7 +86,7 @@ def purge_user_content(user):
     db.session.flush()
     for slug in slugs:
         delete_wiki_repos(user.username, slug)
-    user_dir = os.path.join(current_app.config["REPOS_DIR"], user.username)
+    user_dir = os.path.join(repo_directory(user.username), user.username)
     if os.path.isdir(user_dir):
         shutil.rmtree(user_dir)
     return {"wikis": slugs, "api_keys_revoked": keys}
@@ -158,6 +159,7 @@ def register_moderation_commands(group):
     @click.option("--reason", default="", help="Moderation note stored on the account.")
     @click.option("--purge", is_flag=True, default=False, help="Also delete all wikis and revoke API keys.")
     @click.option("--execute", is_flag=True, default=False, help="Apply changes (default is a dry run).")
+    @repository_transaction(writing=True)
     def suspend_command(username, reason, purge, execute):
         """Suspend an account (dry run unless --execute)."""
         from app import db
@@ -221,6 +223,7 @@ def register_moderation_commands(group):
     @click.option("--same-domain", default=20, show_default=True, help="Flag >= N outbound links to one domain.")
     @click.option("--deny", multiple=True, help="Extra denylisted domains (repeatable).")
     @click.option("--json", "as_json", is_flag=True, default=False)
+    @repository_transaction(writing=False)
     def abuse_report_command(days, velocity, same_domain, deny, as_json):
         """List untrusted accounts that look like spam (read-only)."""
         from flask import current_app
@@ -322,6 +325,7 @@ def register_curation_commands(group):
     @click.option("--supersedes", type=int, default=None, help="Id of a judgement this one replaces.")
     @click.option("--reply-url", default=None, help="Link to the owner's published reply or appeal.")
     @click.option("--execute", is_flag=True, default=False, help="Apply changes (default is a dry run).")
+    @repository_transaction(writing=True)
     def flag_command(target, reason, polarity, scope, evidence, note, curator, review_days, expires_days,
                      supersedes, reply_url, execute):
         """Record a curation judgement (dry run unless --execute). Never deletes content."""

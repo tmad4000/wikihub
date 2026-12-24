@@ -4,13 +4,15 @@ wiki + page REST API endpoints.
 
 import json
 import os
+import re
 import secrets
 import subprocess
 
 import requests
+
+from app.postgres_git import repo_directory
 from flask import Response, current_app, jsonify, request
 
-from app.url_utils import url_path_from_page_path
 
 from app import db
 from app.backlinks import get_backlinks_for_page, serialize_backlink
@@ -229,7 +231,8 @@ def _merge_non_owner_write(owner_user, wiki, page, submitted, current_full=None)
             author_id=user.id if user else None,
             author_name=user.username if user else "anonymous",
         )
-        db.session.commit()
+        from app.postgres_git import commit_conflict_proposal
+        commit_conflict_proposal()
         return None, (jsonify({
             "error": "conflict",
             "reason": "private_bands",
@@ -818,7 +821,7 @@ def rename_wiki(owner, slug):
             return {"error": "conflict", "message": f"Slug '{new_slug}' is reserved by another wiki's redirect"}, 409
 
     old_slug = wiki.slug
-    repos_dir = current_app.config["REPOS_DIR"]
+    repos_dir = repo_directory(owner_user.username)
     safe_user = "".join(c for c in owner_user.username if c.isalnum() or c in "-_")
 
     # rename git repos on disk
@@ -1338,6 +1341,10 @@ def replace_page(owner, slug, page_path):
 @api_auth_optional
 @rate_limit_writes()
 def patch_page(owner, slug, page_path):
+    return _apply_page_patch(owner, slug, page_path, request.get_json(silent=True) or {})
+
+
+def _apply_page_patch(owner, slug, page_path, data):
     owner_user, wiki, err = _get_wiki_or_404(owner, slug)
     if err:
         return err
@@ -1388,7 +1395,6 @@ def patch_page(owner, slug, page_path):
         if expected != page.content_hash:
             return {"error": "conflict", "message": "Page was modified since you last read it (ETag mismatch). Re-fetch and retry."}, 409
 
-    data = request.get_json(silent=True) or {}
     new_path = data.get("new_path")
     content = data.get("content")
     append_section = data.get("append_section")
@@ -1832,6 +1838,8 @@ def _email_share_context(owner_user, wiki, inviter_user):
 
 def _notify_existing_user(*, target_username, role, ctx):
     """Fire a share-invite email to an already-registered user; safe no-op if no email."""
+    if os.environ.get("WIKIHUB_STAGE") == "1":
+        return
     target = User.query.filter_by(username=target_username).first()
     if not target or not target.email:
         return
@@ -2107,25 +2115,12 @@ def shared_with_me():
 
 @api_bp.route("/wikis/<owner>/<slug>/pages/<path:page_path>/append-section", methods=["POST"])
 @api_auth_optional
+@rate_limit_writes()
 def append_section(owner, slug, page_path):
-    page_path = _normalize_page_path_param(page_path)
-    canonical_path = url_path_from_page_path(page_path, strip_md=False)
-    payload = request.get_json(silent=True) or {}
-    patch_payload = {
-        "heading": payload.get("heading"),
-        "content": payload.get("content"),
-    }
-    headers = {}
-    auth = request.headers.get("Authorization")
-    if auth:
-        headers["Authorization"] = auth
-    with current_app.test_client() as client:
-        resp = client.patch(
-            f"/api/v1/wikis/{owner}/{slug}/pages/{canonical_path}",
-            json={"append_section": patch_payload},
-            headers=headers,
-        )
-        return (resp.get_data(), resp.status_code, resp.headers.items())
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not all(isinstance(payload.get(key), str) for key in ("heading", "content")):
+        return {"error": "bad_request", "message": "append_section requires heading and content"}, 400
+    return _apply_page_patch(owner, slug, page_path, {"append_section": payload})
 
 
 # --- search ---
@@ -2173,8 +2168,11 @@ def search_pages():
     scope = request.args.get("scope", "global")
     wiki_param = request.args.get("wiki")
     tag = request.args.get("tag")
-    limit = min(int(request.args.get("limit", 20)), 100)
-    offset = int(request.args.get("offset", 0))
+    try:
+        limit = max(0, min(int(request.args.get("limit", 20)), 100))
+        offset = max(0, int(request.args.get("offset", 0)))
+    except ValueError:
+        return jsonify(error="Invalid search pagination"), 400
 
     query = Page.query.join(Wiki).join(User, Wiki.owner_id == User.id).filter(User.suspended_at.is_(None))
     public_search_visibilities = ("public", "public-view", "public-edit")
@@ -2201,23 +2199,28 @@ def search_pages():
             db.cast(Page.frontmatter_json["tags"], db.String).contains(tag)
         )
 
-    # fuzzy search: combine full-text, ILIKE on title/path, and trigram similarity
+    # Older wiki rows can lack the stored vector. Search their indexed metadata with core PostgreSQL.
     like_pattern = f"%{q}%"
     ts_query = db.func.plainto_tsquery("english", q)
+    vector = db.func.coalesce(Page.search_vector,
+        db.func.to_tsvector("english", db.func.concat_ws(" ", Page.title, Page.path, Page.excerpt)))
     fuzzy_filter = db.or_(
-        Page.search_vector.op("@@")(ts_query),
+        vector.op("@@")(ts_query),
         Page.title.ilike(like_pattern),
         Page.path.ilike(like_pattern),
     )
     query = query.filter(fuzzy_filter)
 
-    # rank: full-text rank + trigram similarity on title for ordering
-    ts_rank = db.func.ts_rank(Page.search_vector, ts_query)
-    trgm_sim = db.func.similarity(db.func.coalesce(Page.title, Page.path), q)
-    # wikihub-f3b7: content curated against (account, wiki or page) sorts last.
+    # The staging schema cannot use the pg_trgm extension in a separate schema.
+    ts_rank = db.func.ts_rank(vector, ts_query)
+    if os.environ.get("WIKIHUB_STORE") == "postgres":
+        ranking = [ts_rank.desc(), Page.title.ilike(like_pattern).desc(), Page.id.asc()]
+    else:
+        trgm_sim = db.func.similarity(db.func.coalesce(Page.title, Page.path), q)
+        ranking = [(ts_rank + trgm_sim).desc()]
     ordered_query = query.order_by(
         curated_against_sort_key(user_id_col=User.id, wiki_id_col=Wiki.id, page_id_col=Page.id),
-        (ts_rank + trgm_sim).desc(),
+        *ranking,
     )
 
     if user:
@@ -2265,66 +2268,21 @@ def wiki_history(owner, slug):
     if err:
         return err
 
-    from app.git_backend import _repo_path
+    from app.routes.wiki import _git_history
 
     user = getattr(request, "current_user", None)
     is_owner = bool(user and user.id == wiki.owner_id)
-    repo = _repo_path(owner_user.username, wiki.slug, public=not is_owner)
-    if not os.path.isdir(repo):
-        return jsonify({"commits": [], "total": 0})
-
-    limit = min(int(request.args.get("limit", 20)), 100)
-    offset = max(int(request.args.get("offset", 0)), 0)
+    try:
+        limit = max(0, min(int(request.args.get("limit", 20)), 100))
+        offset = max(int(request.args.get("offset", 0)), 0)
+    except ValueError:
+        return {"error": "invalid", "message": "Invalid history pagination"}, 400
     path = request.args.get("path")
     if _is_wikihub_plumbing_path(path):
         return {"error": "not_found", "message": "Path not found"}, 404
 
-    cmd = [
-        "git",
-        "-C",
-        repo,
-        "log",
-        "--format=%H%x1f%an%x1f%aI%x1f%s",
-        "--name-only",
-        f"--max-count={limit}",
-        f"--skip={offset}",
-    ]
-    if path:
-        cmd += ["--", path]
-    else:
-        cmd += ["--", ".", ":(exclude).wikihub", ":(exclude).wikihub/**"]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        return {"error": "git_error", "message": result.stderr.strip() or "Unable to read history"}, 500
-
-    # parse: each commit is a format line (4 fields joined by \x1f),
-    # followed by zero or more filenames, each on their own line.
-    # blank lines separate commits. filenames never contain \x1f.
-    commits = []
-    current = None
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split("\x1f")
-        if len(parts) == 4:
-            if current:
-                commits.append(current)
-            sha, author, date, message = parts
-            current = {
-                "sha": sha,
-                "author": author or "anonymous",
-                "date": date,
-                "message": message,
-                "files_changed": [],
-            }
-        elif current is not None:
-            if not _is_wikihub_plumbing_path(line):
-                current["files_changed"].append(line)
-    if current:
-        commits.append(current)
-
-    commits = [commit for commit in commits if commit["files_changed"]]
+    commits = _git_history(owner_user.username, wiki.slug, public=not is_owner,
+                           path=path, limit=limit, offset=offset)
     return jsonify({"commits": commits, "total": len(commits)})
 
 
@@ -2342,11 +2300,15 @@ def revert_page(owner, slug):
     data = request.get_json(silent=True) or {}
     sha = data.get("sha", "").strip()
     path = data.get("path", "").strip()
-    if not sha or not path:
-        return {"error": "invalid", "message": "sha and path are required"}, 400
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", sha) or not path:
+        return {"error": "invalid", "message": "A commit SHA and a page path are required"}, 400
     normalized_path = _normalize_page_path_param(path)
     if _is_wikihub_plumbing_path(normalized_path) and not _is_acl_file_path(normalized_path):
         return _reject_wikihub_plumbing_path()
+    if _is_acl_file_path(normalized_path):
+        path = ACL_FILE_PATH
+    elif not Page.query.filter_by(wiki_id=wiki.id, path=path).first():
+        return {"error": "not_found", "message": "Page not found"}, 404
 
     from app.git_backend import _repo_path
 

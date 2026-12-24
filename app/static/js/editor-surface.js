@@ -1249,8 +1249,32 @@
       });
     }
 
-    form.addEventListener('submit', function (event) {
+    form.addEventListener('submit', async function (event) {
       surface.flush();
+      if (!editorConfig.existingPage && editorConfig.createViaApi) {
+        event.preventDefault();
+        if (editorState.saving) return;
+        var path = normalizePath(pathInput ? pathInput.value : editorConfig.initialPath);
+        var wikiRef = encodeURIComponent(editorConfig.owner) + '/' + encodeURIComponent(editorConfig.slug);
+        setSaveButtonLoading(true);
+        try {
+          var response = await fetch('/api/v1/wikis/' + wikiRef + '/pages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: path, content: ta.value, visibility: visibilityInput.value }),
+          });
+          var data = await response.json();
+          if (!response.ok) throw new Error(data.message || 'Could not create page');
+          surface.markSubmitting(true);
+          window.location.href = '/@' + wikiRef + '/' + encodedPath(path.replace(/\.md$/, ''));
+        } catch (error) {
+          surface.markSubmitting(false);
+          setBanner(error.message || 'Could not create page', [], 'conflict');
+        } finally {
+          setSaveButtonLoading(false);
+        }
+        return;
+      }
       if (!editorConfig.existingPage) {
         surface.markSubmitting(true);
         setSaveButtonLoading(true);

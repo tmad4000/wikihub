@@ -32,6 +32,7 @@ os.environ["ADMIN_TOKEN"] = "test-admin-token"
 os.environ["SESSION_COOKIE_SECURE"] = "0"
 
 from app import create_app, db
+from app.postgres_git import repo_directory, repository_transaction
 from app.auth_utils import _ip_write_timestamps, _write_timestamps
 from app.models import CustomDomain, ExternalIdentity, Page, User, Wiki, utcnow
 
@@ -39,6 +40,18 @@ from app.models import CustomDomain, ExternalIdentity, Page, User, Wiki, utcnow
 def setup():
     shutil.rmtree(os.environ["REPOS_DIR"], ignore_errors=True)
     app = create_app()
+    # Keep setup/inspection in its own ORM identity map. Each HTTP call gets
+    # the fresh app context that Flask gives a real WSGI request.
+    from flask import has_app_context
+    from flask.testing import FlaskClient
+    class RequestClient(FlaskClient):
+        def open(self, *args, **kwargs):
+            with self.application.app_context():
+                response = super().open(*args, **kwargs)
+            if has_app_context():
+                db.session.expire_all()
+            return response
+    app.test_client_class = RequestClient
     app.config["TESTING"] = True
     app.config["WTF_CSRF_ENABLED"] = False
     # Brand-new test accounts are untrusted; the spam tests opt back in.
@@ -353,7 +366,8 @@ def test_suggest_edit_uses_visual_editor(client, api_key):
         "path": "bare.md", "content": "# Bare\n\nNo frontmatter here.", "visibility": "public-edit",
     }, headers=h)
     assert r.status_code == 201
-    sync_page_to_repo("agent1", "suggest-visual", "bare.md", "# Bare\n\nNo frontmatter here.\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "suggest-visual", "bare.md", "# Bare\n\nNo frontmatter here.\n")
     injections = [
         "---\n# just a comment\ntitle: Hacked\npinned: true\n---\n\n# Bare\n\nInjected A.",
         "---\n\"title\": Hacked\n'tags': [x]\n---\n\n# Bare\n\nInjected B.",
@@ -596,7 +610,8 @@ def test_binary_file_serving(client, api_key):
 
     # make wiki/** public so binary files are accessible — write ACL directly to git
     from app.git_sync import sync_page_to_repo
-    sync_page_to_repo("agent1", "media-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
+    with repository_transaction():
+        sync_page_to_repo("agent1", "media-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
 
     # add a page with an image embed
     r = client.post("/api/v1/wikis/agent1/media-wiki/pages", json={
@@ -618,37 +633,38 @@ def test_binary_file_serving(client, api_key):
     )
     from app.git_sync import _git_bytes, _git, _repo_path, _AUTHOR_ENV
     import tempfile
-    repo = _repo_path("agent1", "media-wiki")
-    idx = tempfile.mktemp(prefix="wikihub-test-bin-", suffix=".idx")
-    env = {"GIT_INDEX_FILE": idx}
-    try:
-        # read existing tree first
-        existing = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").strip().split("\n")
-        for f in existing:
-            if f:
-                blob_info = _git(repo, "ls-tree", "HEAD", f).strip().split()
-                if len(blob_info) >= 3:
-                    _git(repo, "update-index", "--add", "--cacheinfo", blob_info[0].split()[0] if ' ' in blob_info[0] else "100644", blob_info[2], f, env=env)
-        # add binary file
-        blob = _git_bytes(repo, "hash-object", "-w", "--stdin", input=png_data, env=env).strip().decode()
-        _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob, "wiki/test.png", env=env)
-        # add fake PDF
-        pdf_data = b"%PDF-1.4 fake pdf content for testing"
-        blob2 = _git_bytes(repo, "hash-object", "-w", "--stdin", input=pdf_data, env=env).strip().decode()
-        _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob2, "wiki/doc.pdf", env=env)
-        tree = _git(repo, "write-tree", env=env)
-        parent = _git(repo, "rev-parse", "HEAD")
-        commit = _git(repo, "commit-tree", tree, "-p", parent, "-m", "Add test binary files", env={**env, **_AUTHOR_ENV})
-        _git(repo, "update-ref", "refs/heads/main", commit)
-    finally:
-        if os.path.exists(idx):
-            os.unlink(idx)
+    with repository_transaction():
+        repo = _repo_path("agent1", "media-wiki")
+        idx = tempfile.mktemp(prefix="wikihub-test-bin-", suffix=".idx")
+        env = {"GIT_INDEX_FILE": idx}
+        try:
+            # read existing tree first
+            existing = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").strip().split("\n")
+            for f in existing:
+                if f:
+                    blob_info = _git(repo, "ls-tree", "HEAD", f).strip().split()
+                    if len(blob_info) >= 3:
+                        _git(repo, "update-index", "--add", "--cacheinfo", blob_info[0].split()[0] if ' ' in blob_info[0] else "100644", blob_info[2], f, env=env)
+            # add binary file
+            blob = _git_bytes(repo, "hash-object", "-w", "--stdin", input=png_data, env=env).strip().decode()
+            _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob, "wiki/test.png", env=env)
+            # add fake PDF
+            pdf_data = b"%PDF-1.4 fake pdf content for testing"
+            blob2 = _git_bytes(repo, "hash-object", "-w", "--stdin", input=pdf_data, env=env).strip().decode()
+            _git(repo, "update-index", "--add", "--cacheinfo", "100644", blob2, "wiki/doc.pdf", env=env)
+            tree = _git(repo, "write-tree", env=env)
+            parent = _git(repo, "rev-parse", "HEAD")
+            commit = _git(repo, "commit-tree", tree, "-p", parent, "-m", "Add test binary files", env={**env, **_AUTHOR_ENV})
+            _git(repo, "update-ref", "refs/heads/main", commit)
+        finally:
+            if os.path.exists(idx):
+                os.unlink(idx)
 
-    # regenerate public mirror
-    from app.wiki_ops import load_acl_rules
-    from app.git_sync import regenerate_public_mirror
-    acl_rules = load_acl_rules("agent1", "media-wiki")
-    regenerate_public_mirror("agent1", "media-wiki", acl_rules)
+        # regenerate public mirror
+        from app.wiki_ops import load_acl_rules
+        from app.git_sync import regenerate_public_mirror
+        acl_rules = load_acl_rules("agent1", "media-wiki")
+        regenerate_public_mirror("agent1", "media-wiki", acl_rules)
 
     # serve image — should return PNG with correct content type
     r = client.get("/@agent1/media-wiki/wiki/test.png")
@@ -721,8 +737,10 @@ def test_binary_file_serving(client, api_key):
     assert "application/octet-stream" in r.content_type
     assert "attachment" in r.headers.get("Content-Disposition", "")
     # Owner writes the opt-in allowlist (a .wikihub/ plumbing file) and republishes.
-    sync_page_to_repo("agent1", "media-wiki", ".wikihub/serve-inline", "wiki/deck.html\n")
-    regenerate_public_mirror("agent1", "media-wiki", load_acl_rules("agent1", "media-wiki"))
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "media-wiki", ".wikihub/serve-inline", "wiki/deck.html\n")
+    with repository_transaction(writing=True):
+        regenerate_public_mirror("agent1", "media-wiki", load_acl_rules("agent1", "media-wiki"))
     r = client.get("/@agent1/media-wiki/wiki/deck.html")
     assert r.status_code == 200
     assert r.content_type.startswith("text/html"), f"opted-in .html should be text/html, got {r.content_type}"
@@ -766,14 +784,15 @@ def test_binary_file_serving(client, api_key):
     # reset=True (share/ACL change/fork) would silently delete .txt/.png Page rows.
     from app.wiki_ops import index_repo_pages
     from app.models import Wiki, Page
-    wiki_obj = Wiki.query.filter_by(slug="media-wiki").first()
-    assert Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first() is not None
-    index_repo_pages("agent1", "media-wiki", wiki_obj, reset=True)
-    db.session.commit()
-    txt_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first()
-    assert txt_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
-    png_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/test.png").first()
-    assert png_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
+    with repository_transaction():
+        wiki_obj = Wiki.query.filter_by(slug="media-wiki").first()
+        assert Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first() is not None
+        index_repo_pages("agent1", "media-wiki", wiki_obj, reset=True)
+        db.session.commit()
+        txt_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/notes.txt").first()
+        assert txt_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
+        png_page = Page.query.filter_by(wiki_id=wiki_obj.id, path="wiki/test.png").first()
+        assert png_page is not None, "non-md Page row was wiped by index_repo_pages(reset=True)"
 
 
 def test_unlisted_view_acl_default_readable_by_anon(client, api_key):
@@ -808,7 +827,8 @@ def test_unlisted_view_acl_default_readable_by_anon(client, api_key):
     # wiki with an ACL default of unlisted-view (accessible by URL, not listed)
     r = client.post("/api/v1/wikis", json={"slug": "kb15", "title": "KB15"}, headers=h)
     assert r.status_code == 201
-    sync_page_to_repo("agent1", "kb15", ".wikihub/acl", "* unlisted-view\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "kb15", ".wikihub/acl", "* unlisted-view\n")
 
     # page created without frontmatter visibility inherits the wiki default
     r = client.post("/api/v1/wikis/agent1/kb15/pages", json={
@@ -1172,7 +1192,8 @@ def test_zip_upload(client, api_key):
     assert r.status_code == 200
     assert r.get_json()["results"] == [], "uploaded plumbing markdown must not be indexed"
     from app.git_sync import read_file_from_repo
-    assert read_file_from_repo("uploader", "uploaded", ".wikihub/dotserve.md") is None
+    with repository_transaction(writing=False):
+        assert read_file_from_repo("uploader", "uploaded", ".wikihub/dotserve.md") is None
 
 
 def test_anonymous_upload(app):
@@ -3932,7 +3953,8 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     }, headers=h)
     assert r.status_code == 201, f"generic ACL write failed: {r.status_code} {r.data[:200]}"
     assert r.get_json()["reindexed"] is True
-    assert read_file_from_repo("agent1", slug, ".wikihub/acl") == "* unlisted-view\n"
+    with repository_transaction(writing=False):
+        assert read_file_from_repo("agent1", slug, ".wikihub/acl") == "* unlisted-view\n"
     assert Page.query.filter_by(wiki_id=wiki_id, path=".wikihub/acl").first() is None, \
         ".wikihub/acl must stay plumbing, not an indexed page"
     assert visibility_for("index.md") == "unlisted"
@@ -4012,8 +4034,10 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     assert claimable_after_replace["anonymous"] is True
     assert claimable_after_replace["claimable"] is True
     assert claimable_after_replace["created_at"] == claimable_before_replace["created_at"]
-    assert read_file_from_repo("agent1", slug, ".wikihub/acl", public=True) is None
-    assert read_file_from_repo("agent1", slug, ".wikihub/events.jsonl", public=True) is None
+    with repository_transaction(writing=False):
+        assert read_file_from_repo("agent1", slug, ".wikihub/acl", public=True) is None
+    with repository_transaction(writing=False):
+        assert read_file_from_repo("agent1", slug, ".wikihub/events.jsonl", public=True) is None
 
     share_user = client.post("/api/v1/accounts", json={"username": "gbsharetarget"}).get_json()
     bulk_user = client.post("/api/v1/accounts", json={"username": "gbbulktarget"}).get_json()
@@ -4135,7 +4159,8 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     assert Page.query.filter_by(wiki_id=wiki_id, path=".wikihub/dot-events.jsonl").first() is None
     assert Page.query.filter_by(wiki_id=wiki_id, path=".wikihub/dot-serve-inline.md").first() is None
     assert Page.query.filter_by(wiki_id=wiki_id, path=".wikihub/dot-serve-inline/index.md").first() is None
-    assert read_file_from_repo("agent1", slug, ".wikihub/serve-inline/index.md") is None
+    with repository_transaction(writing=False):
+        assert read_file_from_repo("agent1", slug, ".wikihub/serve-inline/index.md") is None
 
     r = client.get(f"/api/v1/wikis/agent1/{slug}/pages", headers=h)
     assert r.status_code == 200
@@ -4173,7 +4198,8 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     assert r.status_code == 200
     assert r.get_json()["results"] == [], "admin plumbing sync must not become searchable"
 
-    sync_page_to_repo("agent1", slug, ".wikihub/serve-inline.md", "# Serve Inline\n\nhistory plumbing secret")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", slug, ".wikihub/serve-inline.md", "# Serve Inline\n\nhistory plumbing secret")
 
     from app.wiki_ops import refresh_wikilinks_for_page, update_page_metadata
     stale_marker = "GBVisibility Stale Plumbing Marker"
@@ -4335,49 +4361,49 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
 
     from app.git_backend import _repo_path
     import subprocess
-    repo_path = _repo_path("agent1", slug)
-    public_repo_path = _repo_path("agent1", slug, public=True)
-    public_idx = os.path.join(os.environ["REPOS_DIR"], "stale-public-zip.idx")
-    public_env = {**os.environ, "GIT_INDEX_FILE": public_idx}
-    try:
-        subprocess.run(["git", "-C", public_repo_path, "read-tree", "HEAD"], env=public_env, check=True, capture_output=True)
-        blob = subprocess.run(
-            ["git", "-C", public_repo_path, "hash-object", "-w", "--stdin"],
-            input=b"stale mirrored plumbing secret",
-            env=public_env,
-            check=True,
-            capture_output=True,
-        ).stdout.strip().decode()
-        subprocess.run(
-            ["git", "-C", public_repo_path, "update-index", "--add", "--cacheinfo", "100644", blob, ".wikihub/serve-inline.md"],
-            env=public_env,
-            check=True,
-            capture_output=True,
-        )
-        tree = subprocess.run(
-            ["git", "-C", public_repo_path, "write-tree"],
-            env=public_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        head = subprocess.run(
-            ["git", "-C", public_repo_path, "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        commit = subprocess.run(
-            ["git", "-C", public_repo_path, "commit-tree", tree, "-p", head, "-m", "stale public plumbing"],
-            env=public_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        subprocess.run(["git", "-C", public_repo_path, "update-ref", "refs/heads/main", commit], check=True, capture_output=True)
-    finally:
-        if os.path.exists(public_idx):
-            os.unlink(public_idx)
+    with repository_transaction(writing=True):
+        public_repo_path = _repo_path("agent1", slug, public=True)
+        public_idx = os.path.join(os.environ["REPOS_DIR"], "stale-public-zip.idx")
+        public_env = {**os.environ, "GIT_INDEX_FILE": public_idx}
+        try:
+            subprocess.run(["git", "-C", public_repo_path, "read-tree", "HEAD"], env=public_env, check=True, capture_output=True)
+            blob = subprocess.run(
+                ["git", "-C", public_repo_path, "hash-object", "-w", "--stdin"],
+                input=b"stale mirrored plumbing secret",
+                env=public_env,
+                check=True,
+                capture_output=True,
+            ).stdout.strip().decode()
+            subprocess.run(
+                ["git", "-C", public_repo_path, "update-index", "--add", "--cacheinfo", "100644", blob, ".wikihub/serve-inline.md"],
+                env=public_env,
+                check=True,
+                capture_output=True,
+            )
+            tree = subprocess.run(
+                ["git", "-C", public_repo_path, "write-tree"],
+                env=public_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            head = subprocess.run(
+                ["git", "-C", public_repo_path, "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            commit = subprocess.run(
+                ["git", "-C", public_repo_path, "commit-tree", tree, "-p", head, "-m", "stale public plumbing"],
+                env=public_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", public_repo_path, "update-ref", "refs/heads/main", commit], check=True, capture_output=True)
+        finally:
+            if os.path.exists(public_idx):
+                os.unlink(public_idx)
     r = anon.get(f"/@agent1/{slug}.zip")
     assert r.status_code == 200, f"wiki zip failed: {r.status_code}"
     with zipfile.ZipFile(io.BytesIO(r.data)) as zf:
@@ -4385,9 +4411,11 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
         assert all(not name.startswith(".wikihub/") and name != ".wikihub" for name in names), \
             "wiki zip must exclude stale mirrored plumbing files"
 
-    acl_sha = subprocess.check_output([
-        "git", "-C", repo_path, "log", "-1", "--format=%H", "--", ".wikihub/acl"
-    ], text=True).strip()
+    with repository_transaction(writing=False):
+        repo_path = _repo_path("agent1", slug)
+        acl_sha = subprocess.check_output([
+            "git", "-C", repo_path, "log", "-1", "--format=%H", "--", ".wikihub/acl"
+        ], text=True).strip()
 
     grantee_browser = app.test_client()
     r = grantee_browser.get(f"/auth/login?api_key={share_user['api_key']}&next=/", follow_redirects=False)
@@ -4461,7 +4489,8 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     assert hook_wiki is not None
     assert Page.query.filter_by(wiki_id=hook_wiki.id, path="log.md").first().visibility == "private"
 
-    sync_page_to_repo("agent1", hook_slug, ".wikihub/acl", "* public-view\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", hook_slug, ".wikihub/acl", "* public-view\n")
     r = client.post("/api/v1/admin/regenerate-mirror", json={
         "username": "agent1",
         "slug": hook_slug,
@@ -4489,7 +4518,8 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     r = client.delete(f"/api/v1/wikis/agent1/{delete_slug}/pages/.wikihub/acl", headers=h)
     assert r.status_code == 204
     db.session.expire_all()
-    assert read_file_from_repo("agent1", delete_slug, ".wikihub/acl") is None
+    with repository_transaction(writing=False):
+        assert read_file_from_repo("agent1", delete_slug, ".wikihub/acl") is None
     assert Page.query.filter_by(wiki_id=delete_wiki.id, path="log.md").first().visibility == "private"
     r = anon.get(f"/@agent1/{delete_slug}/log")
     assert r.status_code in (401, 403), f"deleting ACL should restore private default, got {r.status_code}"
@@ -4502,10 +4532,11 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
 
     from app.git_backend import _repo_path
     import subprocess
-    repo_path = _repo_path("agent1", revert_slug)
-    private_acl_sha = subprocess.check_output([
-        "git", "-C", repo_path, "log", "--format=%H", "--", ".wikihub/acl"
-    ], text=True).splitlines()[-1]
+    with repository_transaction(writing=False):
+        repo_path = _repo_path("agent1", revert_slug)
+        private_acl_sha = subprocess.check_output([
+            "git", "-C", repo_path, "log", "--format=%H", "--", ".wikihub/acl"
+        ], text=True).splitlines()[-1]
 
     r = client.put(f"/api/v1/wikis/agent1/{revert_slug}/pages/.wikihub/acl", json={
         "content": "* unlisted-view\n",
@@ -4525,7 +4556,8 @@ def test_acl_file_updates_reindex_inherited_visibility_without_discovery_leaks(a
     db.session.expire_all()
     assert Page.query.filter_by(wiki_id=revert_wiki.id, path=".wikihub/acl").first() is None
     assert Page.query.filter_by(wiki_id=revert_wiki.id, path="log.md").first().visibility == "private"
-    reverted_acl = read_file_from_repo("agent1", revert_slug, ".wikihub/acl")
+    with repository_transaction(writing=False):
+        reverted_acl = read_file_from_repo("agent1", revert_slug, ".wikihub/acl")
     assert "* private\n" in reverted_acl
     assert "* unlisted-view\n" not in reverted_acl
     r = anon.get(f"/@agent1/{revert_slug}/log")
@@ -6069,7 +6101,8 @@ def test_html_embed_inline_iframe(client, api_key):
     r = client.post("/api/v1/wikis", json={"slug": "embed-wiki", "title": "Embeds"}, headers=h)
     assert r.status_code == 201
 
-    sync_page_to_repo("agent1", "embed-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "embed-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
 
     # store two decks; opt only the first one in
     for name in ("deck.html", "other.html"):
@@ -6079,8 +6112,10 @@ def test_html_embed_inline_iframe(client, api_key):
             "visibility": "public",
         }, headers=h)
         assert r.status_code == 201
-    sync_page_to_repo("agent1", "embed-wiki", ".wikihub/serve-inline", "wiki/deck.html\n")
-    regenerate_public_mirror("agent1", "embed-wiki", load_acl_rules("agent1", "embed-wiki"))
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "embed-wiki", ".wikihub/serve-inline", "wiki/deck.html\n")
+    with repository_transaction(writing=True):
+        regenerate_public_mirror("agent1", "embed-wiki", load_acl_rules("agent1", "embed-wiki"))
 
     # NOTE: render_page resolves the embed against the current page's directory,
     # so a page living at wiki/index.md embedding ![[deck.html]] resolves to
@@ -6091,8 +6126,9 @@ def test_html_embed_inline_iframe(client, api_key):
         "![[deck.html|600]]\n\n"
         "![[other.html]]\n"
     )
-    html = render_page(md, wiki_owner="agent1", wiki_slug="embed-wiki",
-                       current_page_path="wiki/index.md")
+    with repository_transaction(writing=False):
+        html = render_page(md, wiki_owner="agent1", wiki_slug="embed-wiki",
+                           current_page_path="wiki/index.md")
 
     # opted-in deck.html -> sandboxed iframe pointing at the standalone serve URL
     raw_url = "/@agent1/embed-wiki/wiki/deck.html"
@@ -6141,7 +6177,8 @@ def test_html_viewer_embedded_in_reader_chrome(client, api_key):
 
     r = client.post("/api/v1/wikis", json={"slug": "viewer-wiki", "title": "Viewer"}, headers=h)
     assert r.status_code == 201
-    sync_page_to_repo("agent1", "viewer-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "viewer-wiki", ".wikihub/acl", "* private\nwiki/** public\n")
 
     r = client.post("/api/v1/wikis/agent1/viewer-wiki/pages", json={
         "path": "wiki/deck.html",
@@ -6151,8 +6188,10 @@ def test_html_viewer_embedded_in_reader_chrome(client, api_key):
     assert r.status_code == 201
 
     # opt the deck in for inline serving, then publish the mirror
-    sync_page_to_repo("agent1", "viewer-wiki", ".wikihub/serve-inline", "wiki/deck.html\n")
-    regenerate_public_mirror("agent1", "viewer-wiki", load_acl_rules("agent1", "viewer-wiki"))
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "viewer-wiki", ".wikihub/serve-inline", "wiki/deck.html\n")
+    with repository_transaction(writing=True):
+        regenerate_public_mirror("agent1", "viewer-wiki", load_acl_rules("agent1", "viewer-wiki"))
 
     raw_url = "/@agent1/viewer-wiki/wiki/deck.html"
 
@@ -6188,7 +6227,8 @@ def test_html_viewer_embedded_in_reader_chrome(client, api_key):
     # (b) the sidebar tree gives the .html entry a URL ending in ?view=1
     owner = User.query.filter_by(username="agent1").first()
     wiki = Wiki.query.filter_by(owner_id=owner.id, slug="viewer-wiki").first()
-    tree = _build_sidebar_tree("agent1", "viewer-wiki", wiki, public=False)
+    with repository_transaction(writing=False):
+        tree = _build_sidebar_tree("agent1", "viewer-wiki", wiki, public=False)
 
     def find_item(items, path):
         for item in items:
@@ -6295,30 +6335,33 @@ def test_admin_shell_routes_removed_and_admin_token_header_only(client, api_key)
         h = {"Authorization": f"Bearer {api_key}"}
         r = client.post("/api/v1/wikis", json={"slug": "hook-token-wiki", "title": "Hook"}, headers=h)
         assert r.status_code == 201, r.get_data(as_text=True)
-        conf = os.path.join(_repo_path("agent1", "hook-token-wiki"), "hooks", "wikihub.conf")
-        text_conf = open(conf).read()
-        assert "WIKIHUB_ADMIN_TOKEN=test-hook-token" in text_conf
-        assert "test-admin-token" not in text_conf, "admin token must not be written into repo hook config"
-        assert _stat.S_IMODE(os.stat(conf).st_mode) == 0o600, oct(os.stat(conf).st_mode)
+        with repository_transaction(writing=False):
+            conf = os.path.join(_repo_path("agent1", "hook-token-wiki"), "hooks", "wikihub.conf")
+            text_conf = open(conf).read()
+            assert "WIKIHUB_ADMIN_TOKEN=test-hook-token" in text_conf
+            assert "test-admin-token" not in text_conf, "admin token must not be written into repo hook config"
+            assert _stat.S_IMODE(os.stat(conf).st_mode) == 0o600, oct(os.stat(conf).st_mode)
         # the hook token works for the hook callbacks; admin token stays accepted for old repos
         r = anon.post("/api/v1/admin/regenerate-mirror", json={"username": "agent1", "slug": "hook-token-wiki"},
                       headers={"Authorization": "Bearer test-hook-token"})
         assert r.status_code == 200, r.status_code
 
-        # scripts/reinstall_hooks.py refreshes stale hook config + hooks in existing repos
-        import runpy
-        with open(conf, "w") as f:
-            f.write("WIKIHUB_ADMIN_TOKEN=test-admin-token\n")
-        os.chmod(conf, 0o644)
-        pre = os.path.join(os.path.dirname(conf), "pre-receive")
-        with open(pre, "w") as f:
-            f.write("#!/bin/sh\nexit 0\n")
-        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "reinstall_hooks.py")
-        n = runpy.run_path(script)["reinstall_all"]()
-        assert n >= 1
-        assert "WIKIHUB_ADMIN_TOKEN=test-hook-token" in open(conf).read()
-        assert _stat.S_IMODE(os.stat(conf).st_mode) == 0o600
-        assert "symlink_paths_in_tree" in open(pre).read(), "pre-receive must be refreshed"
+        with repository_transaction(writing=False):
+            conf = os.path.join(_repo_path("agent1", "hook-token-wiki"), "hooks", "wikihub.conf")
+            # scripts/reinstall_hooks.py refreshes stale hook config + hooks in existing repos
+            import runpy
+            with open(conf, "w") as f:
+                f.write("WIKIHUB_ADMIN_TOKEN=test-admin-token\n")
+            os.chmod(conf, 0o644)
+            pre = os.path.join(os.path.dirname(conf), "pre-receive")
+            with open(pre, "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "reinstall_hooks.py")
+            n = runpy.run_path(script)["reinstall_all"]()
+            assert n >= 1
+            assert "WIKIHUB_ADMIN_TOKEN=test-hook-token" in open(conf).read()
+            assert _stat.S_IMODE(os.stat(conf).st_mode) == 0o600
+            assert "symlink_paths_in_tree" in open(pre).read(), "pre-receive must be refreshed"
     finally:
         app.config["HOOK_TOKEN"] = original
 
@@ -6358,56 +6401,57 @@ def test_curator_file_tools_refuse_symlinks_and_git_metadata(client, api_key):
     secret_file = os.path.join(outside, "secret.txt")
     with open(secret_file, "w") as f:
         f.write("OUTSIDESECRET4242")
-    repo = _repo_path("agent1", "curator-symlink")
-    _commit_symlink_into_bare_repo(repo, "leak.md", secret_file)
-    assert symlink_paths_in_tree(repo, "HEAD") == ["leak.md"]
-    assert "leak.md" not in list_files_in_repo("agent1", "curator-symlink"), "indexing must skip symlink entries"
-    assert "ok.md" in list_files_in_repo("agent1", "curator-symlink")
+    with repository_transaction(writing=True):
+        repo = _repo_path("agent1", "curator-symlink")
+        _commit_symlink_into_bare_repo(repo, "leak.md", secret_file)
+        assert symlink_paths_in_tree(repo, "HEAD") == ["leak.md"]
+        assert "leak.md" not in list_files_in_repo("agent1", "curator-symlink"), "indexing must skip symlink entries"
+        assert "ok.md" in list_files_in_repo("agent1", "curator-symlink")
 
-    owner = User.query.filter_by(username="agent1").first()
-    work_dir = tempfile.mkdtemp(prefix="curator-test-")
-    try:
-        sess = _make_curator_session(client.application, work_dir, owner="agent1",
-                                     wiki_slug="curator-symlink", username="agent1", user_id=owner.id)
-        clone = sess["clone_path"]
-        assert clone and not os.path.islink(os.path.join(clone, "leak.md")), "clone must not materialize symlinks"
-        out = _execute_tool("read_file", {"path": "agent1/curator-symlink/leak.md"}, sess)
-        assert "OUTSIDESECRET4242" not in out, f"LEAK through historical symlink: {out!r}"
+        owner = User.query.filter_by(username="agent1").first()
+        work_dir = tempfile.mkdtemp(prefix="curator-test-")
+        try:
+            sess = _make_curator_session(client.application, work_dir, owner="agent1",
+                                         wiki_slug="curator-symlink", username="agent1", user_id=owner.id)
+            clone = sess["clone_path"]
+            assert clone and not os.path.islink(os.path.join(clone, "leak.md")), "clone must not materialize symlinks"
+            out = _execute_tool("read_file", {"path": "agent1/curator-symlink/leak.md"}, sess)
+            assert "OUTSIDESECRET4242" not in out, f"LEAK through historical symlink: {out!r}"
 
-        # Defense in depth: links that appear on disk anyway are refused.
-        os.symlink(secret_file, os.path.join(clone, "disk-link.md"))
-        os.symlink(outside, os.path.join(clone, "dirlink"))
-        out = _execute_tool("read_file", {"path": "agent1/curator-symlink/disk-link.md"}, sess)
-        assert "OUTSIDESECRET4242" not in out, f"LEAK through file symlink: {out!r}"
-        out = _execute_tool("read_file", {"path": "agent1/curator-symlink/dirlink/secret.txt"}, sess)
-        assert "OUTSIDESECRET4242" not in out, f"LEAK through dir symlink: {out!r}"
-        out = _execute_tool("write_file", {"path": "agent1/curator-symlink/disk-link.md", "content": "CLOBBER"}, sess)
-        assert not out.startswith("Written"), out
-        out = _execute_tool("write_file", {"path": "agent1/curator-symlink/dirlink/new.md", "content": "CLOBBER"}, sess)
-        assert not out.startswith("Written"), out
-        assert open(secret_file).read() == "OUTSIDESECRET4242", "outside file must be untouched"
-        assert not os.path.exists(os.path.join(outside, "new.md"))
-        listing = _execute_tool("list_files", {"directory": "agent1/curator-symlink"}, sess)
-        assert "disk-link.md" not in listing and "dirlink" not in listing, listing
+            # Defense in depth: links that appear on disk anyway are refused.
+            os.symlink(secret_file, os.path.join(clone, "disk-link.md"))
+            os.symlink(outside, os.path.join(clone, "dirlink"))
+            out = _execute_tool("read_file", {"path": "agent1/curator-symlink/disk-link.md"}, sess)
+            assert "OUTSIDESECRET4242" not in out, f"LEAK through file symlink: {out!r}"
+            out = _execute_tool("read_file", {"path": "agent1/curator-symlink/dirlink/secret.txt"}, sess)
+            assert "OUTSIDESECRET4242" not in out, f"LEAK through dir symlink: {out!r}"
+            out = _execute_tool("write_file", {"path": "agent1/curator-symlink/disk-link.md", "content": "CLOBBER"}, sess)
+            assert not out.startswith("Written"), out
+            out = _execute_tool("write_file", {"path": "agent1/curator-symlink/dirlink/new.md", "content": "CLOBBER"}, sess)
+            assert not out.startswith("Written"), out
+            assert open(secret_file).read() == "OUTSIDESECRET4242", "outside file must be untouched"
+            assert not os.path.exists(os.path.join(outside, "new.md"))
+            listing = _execute_tool("list_files", {"directory": "agent1/curator-symlink"}, sess)
+            assert "disk-link.md" not in listing and "dirlink" not in listing, listing
 
-        # Git metadata is never readable or writable through the tools.
-        git_config = os.path.join(clone, ".git", "config")
-        before = open(git_config).read()
-        for p in ("agent1/curator-symlink/.git/config", "agent1/curator-symlink/.GIT/config",
-                  "agent1/curator-symlink/.git/hooks/post-commit", "agent1/curator-symlink/.gitattributes",
-                  "agent1/curator-symlink/sub/../.git/config"):
-            out = _execute_tool("write_file", {"path": p, "content": "[core]\n\tfsmonitor = touch /tmp/pwned\n"}, sess)
-            assert not out.startswith("Written"), f"git metadata write allowed for {p!r}: {out!r}"
-        assert open(git_config).read() == before, ".git/config must be unchanged"
-        out = _execute_tool("read_file", {"path": "agent1/curator-symlink/.git/config"}, sess)
-        assert "[core]" not in out, out
+            # Git metadata is never readable or writable through the tools.
+            git_config = os.path.join(clone, ".git", "config")
+            before = open(git_config).read()
+            for p in ("agent1/curator-symlink/.git/config", "agent1/curator-symlink/.GIT/config",
+                      "agent1/curator-symlink/.git/hooks/post-commit", "agent1/curator-symlink/.gitattributes",
+                      "agent1/curator-symlink/sub/../.git/config"):
+                out = _execute_tool("write_file", {"path": p, "content": "[core]\n\tfsmonitor = touch /tmp/pwned\n"}, sess)
+                assert not out.startswith("Written"), f"git metadata write allowed for {p!r}: {out!r}"
+            assert open(git_config).read() == before, ".git/config must be unchanged"
+            out = _execute_tool("read_file", {"path": "agent1/curator-symlink/.git/config"}, sess)
+            assert "[core]" not in out, out
 
-        # Ordinary edits still work end to end.
-        out = _execute_tool("write_file", {"path": "agent1/curator-symlink/ok.md", "content": "# ok\n\nedited\n"}, sess)
-        assert out.startswith("Written"), out
-    finally:
-        _sh.rmtree(work_dir, ignore_errors=True)
-        _sh.rmtree(outside, ignore_errors=True)
+            # Ordinary edits still work end to end.
+            out = _execute_tool("write_file", {"path": "agent1/curator-symlink/ok.md", "content": "# ok\n\nedited\n"}, sess)
+            assert out.startswith("Written"), out
+        finally:
+            _sh.rmtree(work_dir, ignore_errors=True)
+            _sh.rmtree(outside, ignore_errors=True)
 
 
 def test_push_with_symlink_is_rejected(client, api_key):
@@ -6419,25 +6463,26 @@ def test_push_with_symlink_is_rejected(client, api_key):
     h = {"Authorization": f"Bearer {api_key}"}
     r = client.post("/api/v1/wikis", json={"slug": "push-symlink", "title": "P"}, headers=h)
     assert r.status_code == 201
-    repo = _repo_path("agent1", "push-symlink")
-    tmp = tempfile.mkdtemp(prefix="push-symlink-")
-    try:
-        clone = os.path.join(tmp, "c")
-        subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
-        os.symlink("/etc/hosts", os.path.join(clone, "evil.md"))
-        git = ["git", "-C", clone, "-c", "user.name=t", "-c", "user.email=t@t"]
-        subprocess.run(git + ["add", "evil.md"], check=True, capture_output=True)
-        subprocess.run(git + ["commit", "-qm", "link"], check=True, capture_output=True)
-        before = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-        for ref in ("HEAD:main", "HEAD:refs/heads/side"):
-            r = subprocess.run(git + ["push", "origin", ref], capture_output=True, text=True, timeout=60)
-            assert r.returncode != 0, f"symlink push to {ref} should be rejected: {r.stdout}{r.stderr}"
-            assert "symbolic links are not supported" in r.stderr, r.stderr
-        after = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-        assert before == after
-        assert "evil.md" not in list_files_in_repo("agent1", "push-symlink")
-    finally:
-        _sh.rmtree(tmp, ignore_errors=True)
+    with repository_transaction(writing=False):
+        repo = _repo_path("agent1", "push-symlink")
+        tmp = tempfile.mkdtemp(prefix="push-symlink-")
+        try:
+            clone = os.path.join(tmp, "c")
+            subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
+            os.symlink("/etc/hosts", os.path.join(clone, "evil.md"))
+            git = ["git", "-C", clone, "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(git + ["add", "evil.md"], check=True, capture_output=True)
+            subprocess.run(git + ["commit", "-qm", "link"], check=True, capture_output=True)
+            before = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+            for ref in ("HEAD:main", "HEAD:refs/heads/side"):
+                r = subprocess.run(git + ["push", "origin", ref], capture_output=True, text=True, timeout=60)
+                assert r.returncode != 0, f"symlink push to {ref} should be rejected: {r.stdout}{r.stderr}"
+                assert "symbolic links are not supported" in r.stderr, r.stderr
+            after = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+            assert before == after
+            assert "evil.md" not in list_files_in_repo("agent1", "push-symlink")
+        finally:
+            _sh.rmtree(tmp, ignore_errors=True)
 
 
 def test_curator_wikihub_api_allowlist(client, api_key):
@@ -7048,12 +7093,13 @@ def test_pending_invite_lifecycle(client, api_key):
         "pending invite should still be waiting"
 
     # simulate email verification (Google OAuth path in prod, direct flag here)
-    future = User.query.filter_by(username="future1").first()
-    future.email_verified_at = utcnow()
-    db.session.commit()
-    applied = materialize_pending_invites_for(future)
-    db.session.commit()
-    assert len(applied) == 1
+    with repository_transaction():
+        future = User.query.filter_by(username="future1").first()
+        future.email_verified_at = utcnow()
+        db.session.commit()
+        applied = materialize_pending_invites_for(future)
+        db.session.commit()
+        assert len(applied) == 1
 
     # PendingInvite row consumed
     assert PendingInvite.query.filter_by(email="future-user@example.com").count() == 0
@@ -7460,6 +7506,9 @@ def test_custom_domain_lifecycle_and_routing(client, api_key):
     assert "Domain Home" not in r.get_data(as_text=True)
 
     from app.git_sync import read_file_from_repo, sync_page_to_repo
+    # Fixture reads/writes outside HTTP must operate on the selected store.
+    read_file_from_repo = repository_transaction(writing=False)(read_file_from_repo)
+    sync_page_to_repo = repository_transaction(writing=True)(sync_page_to_repo)
     sync_page_to_repo(
         "agent1",
         "domain-wiki",
@@ -7706,6 +7755,9 @@ def test_data_table_render_and_sheet_refresh(client, api_key):
     from unittest.mock import patch
     import requests as requests_lib
     from app.git_sync import read_file_from_repo, sync_page_to_repo
+    # Fixture reads/writes outside HTTP must operate on the selected store.
+    read_file_from_repo = repository_transaction(writing=False)(read_file_from_repo)
+    sync_page_to_repo = repository_transaction(writing=True)(sync_page_to_repo)
 
     h = {"Authorization": f"Bearer {api_key}"}
     r = client.post("/api/v1/wikis", json={"slug": "table-wiki", "title": "Table Wiki"}, headers=h)
@@ -8149,8 +8201,8 @@ def _make_curator_session(app, work_dir, owner, wiki_slug, username, user_id):
     direct tool-layer testing without needing an Anthropic API key."""
     import time as _time
     from app.routes.agent_chat import _clone_wiki
-    repos_dir = app.config["REPOS_DIR"]
-    clone_path = _clone_wiki(repos_dir, owner, wiki_slug, work_dir)
+    with repository_transaction(writing=False):
+        clone_path = _clone_wiki(repo_directory(owner, wiki_slug), owner, wiki_slug, work_dir)
     return {
         "conversation_id": "test-session",
         "work_dir": work_dir,
@@ -8197,8 +8249,10 @@ def test_agent_chat_blocks_cross_user_private_read(client, api_key):
     r = client.post("/api/v1/accounts", json={"username": "agent_b"})
     assert r.status_code == 201
     agent_b = User.query.filter_by(username="agent_b").first()
-    sync_page_to_repo("agent1", "curator-priv-a", ".wikihub/acl", "* public-edit\n")
-    sync_page_to_repo("agent1", "curator-priv-a", ".wikihub/serve-inline.md", "# Plumbing Secret\n\nplumbing-agent-chat-secret")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "curator-priv-a", ".wikihub/acl", "* public-edit\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "curator-priv-a", ".wikihub/serve-inline.md", "# Plumbing Secret\n\nplumbing-agent-chat-secret")
 
     work_dir = tempfile.mkdtemp(prefix="curator-test-")
     try:
@@ -8409,7 +8463,8 @@ def test_agent_chat_blocks_plumbing_bootstrap_context(app, client, api_key):
     assert r.status_code == 201
 
     from app.git_sync import sync_page_to_repo
-    sync_page_to_repo("agent1", slug, ".wikihub/serve-inline.md", "# Serve Inline Secret\n")
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", slug, ".wikihub/serve-inline.md", "# Serve Inline Secret\n")
 
     other = client.post("/api/v1/accounts", json={"username": "plumbingviewer"}).get_json()
     other_h = {"Authorization": f"Bearer {other['api_key']}"}
@@ -12201,17 +12256,19 @@ def test_private_bands_mirror_zip_clone_fork(client, api_key):
         names = [n for n in zf.namelist() if n.endswith("notes.md")]
         assert names, zf.namelist()
         _assert_no_band(zf.read(names[0]).decode(), "anon zip")
-    pub = _repo_path("agent1", "bands", public=True)
-    shown = subprocess.run(["git", "-C", pub, "show", "HEAD:notes.md"], capture_output=True, text=True, check=True).stdout
-    _assert_no_band(shown, "public mirror")
-    assert "public outro" in shown
-    count = subprocess.run(["git", "-C", pub, "rev-list", "--count", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    assert count == "1", f"mirror must be a parentless snapshot, got {count} commits"
+    with repository_transaction(writing=False):
+        pub = _repo_path("agent1", "bands", public=True)
+        shown = subprocess.run(["git", "-C", pub, "show", "HEAD:notes.md"], capture_output=True, text=True, check=True).stdout
+        _assert_no_band(shown, "public mirror")
+        assert "public outro" in shown
+        count = subprocess.run(["git", "-C", pub, "rev-list", "--count", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        assert count == "1", f"mirror must be a parentless snapshot, got {count} commits"
     r = _band_req(app.test_client(), "post", "/api/v1/wikis/agent1/bands/fork",
                   headers={"Authorization": f"Bearer {_BAND_STATE['bandreader']}"})
     assert r.status_code in (200, 201), r.data
-    forked = subprocess.run(["git", "-C", _repo_path("bandreader", "bands"), "show", "HEAD:notes.md"], capture_output=True, text=True)
-    _assert_no_band(forked.stdout, "fork")
+    with repository_transaction(writing=False):
+        forked = subprocess.run(["git", "-C", _repo_path("bandreader", "bands"), "show", "HEAD:notes.md"], capture_output=True, text=True)
+        _assert_no_band(forked.stdout, "fork")
 
 
 def test_private_bands_mirror_fail_closed(client, api_key):
@@ -12224,19 +12281,20 @@ def test_private_bands_mirror_fail_closed(client, api_key):
     def boom(_content):
         raise RuntimeError("stripper exploded")
 
-    gs.strip_private_bands = boom
-    try:
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            gs.regenerate_public_mirror("agent1", "bands", [])
-        assert "notes.md" in buf.getvalue(), "regen should warn about the skipped file"
-    finally:
-        gs.strip_private_bands = original
-    pub = _repo_path("agent1", "bands", public=True)
-    listing = subprocess.run(["git", "-C", pub, "ls-tree", "-r", "--name-only", "HEAD"], capture_output=True, text=True).stdout
-    assert "notes.md" not in listing, "fail closed: unstrippable file must be absent from the mirror"
-    from app.wiki_ops import load_acl_rules
-    gs.regenerate_public_mirror("agent1", "bands", load_acl_rules("agent1", "bands"))
+    with repository_transaction(writing=True):
+        gs.strip_private_bands = boom
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                gs.regenerate_public_mirror("agent1", "bands", [])
+            assert "notes.md" in buf.getvalue(), "regen should warn about the skipped file"
+        finally:
+            gs.strip_private_bands = original
+        pub = _repo_path("agent1", "bands", public=True)
+        listing = subprocess.run(["git", "-C", pub, "ls-tree", "-r", "--name-only", "HEAD"], capture_output=True, text=True).stdout
+        assert "notes.md" not in listing, "fail closed: unstrippable file must be absent from the mirror"
+        from app.wiki_ops import load_acl_rules
+        gs.regenerate_public_mirror("agent1", "bands", load_acl_rules("agent1", "bands"))
     # Defence in depth: render_page strips when not told to mark bands.
     _assert_no_band(render_page(_BAND_NOTES), "render_page default")
 
@@ -12325,7 +12383,8 @@ def test_private_bands_normalized_merge_is_clean(client, api_key):
     assert r.status_code in (200, 201), r.data
     # The owner's stored file keeps its unsorted frontmatter.
     from app.git_sync import sync_page_to_repo
-    sync_page_to_repo("agent1", "bands", "tail.md", body)
+    with repository_transaction(writing=True):
+        sync_page_to_repo("agent1", "bands", "tail.md", body)
     anon = app.test_client()
     shown = _band_req(anon, "get", "/api/v1/wikis/agent1/bands/pages/tail.md").get_json()["content"]
     assert "TAILSECRET" not in shown
@@ -12627,7 +12686,8 @@ def test_concurrent_repo_writes_keep_every_commit(app, client, api_key):
     def writer(i):
         try:
             with app.app_context():
-                git_sync.sync_page_to_repo("agent1", slug, f"race/{i}.md", f"race {i}\n")
+                with repository_transaction(writing=True):
+                    git_sync.sync_page_to_repo("agent1", slug, f"race/{i}.md", f"race {i}\n")
         except Exception as exc:  # pragma: no cover - reported below
             errors.append(exc)
 
@@ -12637,29 +12697,31 @@ def test_concurrent_repo_writes_keep_every_commit(app, client, api_key):
     for t in threads:
         t.join()
     assert not errors, errors
-    files = git_sync.list_files_in_repo("agent1", slug)
+    with repository_transaction(writing=False):
+        files = git_sync.list_files_in_repo("agent1", slug)
     missing = [i for i in range(12) if f"race/{i}.md" not in files]
     assert not missing, f"lost concurrent writes: {missing}"
 
-    # Simulate a push landing between our read-tree and update-ref.
-    repo = git_sync._repo_path("agent1", slug)
-    real_cas = git_sync._cas_update_main
-    state = {"moved": False}
+    with repository_transaction(writing=True):
+        # Simulate a push landing between our read-tree and update-ref.
+        repo = git_sync._repo_path("agent1", slug)
+        real_cas = git_sync._cas_update_main
+        state = {"moved": False}
 
-    def racing_cas(repo_path, new_commit, expected_old):
-        if not state["moved"] and repo_path == repo:
-            state["moved"] = True
-            git_sync._apply_repo_changes_once(repo, [{"action": "write", "path": "pushed.md", "content": "pushed\n"}],
-                                              "simulated push", "pusher", "p@x")
-        return real_cas(repo_path, new_commit, expected_old)
+        def racing_cas(repo_path, new_commit, expected_old):
+            if not state["moved"] and repo_path == repo:
+                state["moved"] = True
+                git_sync._apply_repo_changes_once(repo, [{"action": "write", "path": "pushed.md", "content": "pushed\n"}],
+                                                  "simulated push", "pusher", "p@x")
+            return real_cas(repo_path, new_commit, expected_old)
 
-    git_sync._cas_update_main = racing_cas
-    try:
-        assert git_sync.sync_page_to_repo("agent1", slug, "mine.md", "mine\n")
-    finally:
-        git_sync._cas_update_main = real_cas
-    files = git_sync.list_files_in_repo("agent1", slug)
-    assert "pushed.md" in files and "mine.md" in files, "a concurrent ref move discarded a commit"
+        git_sync._cas_update_main = racing_cas
+        try:
+            assert git_sync.sync_page_to_repo("agent1", slug, "mine.md", "mine\n")
+        finally:
+            git_sync._cas_update_main = real_cas
+        files = git_sync.list_files_in_repo("agent1", slug)
+        assert "pushed.md" in files and "mine.md" in files, "a concurrent ref move discarded a commit"
 
 
 def _reader_ask(browser, owner, slug, question, page_path=None, history=None):
@@ -13101,12 +13163,14 @@ def test_page_annotations_scope_anchoring_and_dedup(app, client, key):
     def track_annotations(context):
         if context.mapper.class_ is PageAnnotation:
             update_counts.append(context.result.rowcount)
-    event.listen(db.session(), "after_bulk_update", track_annotations)
+    # The HTTP request has its own ORM session, distinct from this test fixture.
+    session_class = type(db.session())
+    event.listen(session_class, "after_bulk_update", track_annotations)
     try:
         _g.pop("_login_user", None)
         assert owner.post("/@agent1/annot-wiki/reindex").status_code == 200
     finally:
-        event.remove(db.session(), "after_bulk_update", track_annotations)
+        event.remove(session_class, "after_bulk_update", track_annotations)
     assert update_counts and all(n > 0 for n in update_counts)
     page = _page_row(*W, "guide.md")
     assert page.id != old_id, "reset reindex recreated the row"
@@ -13321,10 +13385,18 @@ def test_assistant_draft_new_page_rules(app, client, key):
             git_sync._apply_repo_changes_once(repo, [{"action": "write", "path": "race.md", "content": "pushed"}],
                                               "concurrent push", "pusher", "p@example.org")
         return real_cas(repo, commit, head)
-    with patch.object(git_sync, "_cas_update_main", side_effect=push_first):
+    if os.environ.get("WIKIHUB_STORE") == "postgres":
+        # Writers share an advisory lock. The winning push must commit in its
+        # own transaction before the competing draft acquires that lock.
+        with repository_transaction():
+            assert git_sync.sync_page_to_repo("agent1", "draft-wiki", "race.md", "pushed")
         r = _draft_post(owner, "agent1", "draft-wiki", {**base, "path": "race.md"})
+    else:
+        with patch.object(git_sync, "_cas_update_main", side_effect=push_first):
+            r = _draft_post(owner, "agent1", "draft-wiki", {**base, "path": "race.md"})
     assert r.status_code == 409 and r.get_json()["error"] == "exists"
-    assert git_sync.read_file_from_repo("agent1", "draft-wiki", "race.md") == "pushed"
+    with repository_transaction(writing=False):
+        assert git_sync.read_file_from_repo("agent1", "draft-wiki", "race.md") == "pushed"
     assert _page_row("agent1", "draft-wiki", "race.md") is None
 
     r = _draft_post(owner, "agent1", "draft-wiki", base)
@@ -13610,15 +13682,22 @@ def test_assistant_draft_review_followups(app, client, key):
         else:
             raise AssertionError("expected the simulated crash")
     db.session.rollback()
-    assert git_sync.read_file_from_repo("agent1", "draft-rev", "recovered.md") is not None
+    atomic = os.environ.get("WIKIHUB_STORE") == "postgres"
+    with repository_transaction(writing=False):
+        git_copy = git_sync.read_file_from_repo("agent1", "draft-rev", "recovered.md")
+        assert (git_copy is None) == atomic, "PostgreSQL rolls both writes back on crash"
     assert _page_row(*D, "recovered.md") is None
     r = _draft_post(owner, *D, form)
-    assert r.status_code == 200 and r.get_json()["recovered"] is True and r.get_json()["created"] is False, r.get_data(as_text=True)
+    if atomic:
+        assert r.status_code == 201 and r.get_json()["created"] is True, r.get_data(as_text=True)
+    else:
+        assert r.status_code == 200 and r.get_json()["recovered"] is True and r.get_json()["created"] is False, r.get_data(as_text=True)
     assert _page_row(*D, "recovered.md").author == "agent1"
     r = _draft_post(owner, *D, form)
     assert r.status_code == 200 and r.get_json()["created"] is False
     # Someone else's file at the path is never adopted.
-    git_sync.sync_page_to_repo("agent1", "draft-rev", "foreign.md", "# Foreign\n", message="push", author_name="x")
+    with repository_transaction(writing=True):
+        git_sync.sync_page_to_repo("agent1", "draft-rev", "foreign.md", "# Foreign\n", message="push", author_name="x")
     r = _draft_post(owner, *D, {**base, "path": "foreign"})
     assert r.status_code == 409 and r.get_json()["error"] == "exists"
 
@@ -13684,7 +13763,8 @@ def test_annotation_independent_review_fixes(app, client, key):
     _put_page(client, key, *W, "doc.md", "# Doc\n\nPublic intro sentence.\n\n<!-- private -->\nBand line here.\n<!-- /private -->\n\n"
               "Public outro sentence.\n", visibility=None)
     _put_page(client, key, *W, "cited.md", "# Cited\n\nPublic cited sentence.\n", visibility=None)
-    git_sync.sync_page_to_repo("agent1", "rev2", "data_file.csv", "a,b\n1,2\n", message="add data")
+    with repository_transaction(writing=True):
+        git_sync.sync_page_to_repo("agent1", "rev2", "data_file.csv", "a,b\n1,2\n", message="add data")
     owner = _login_browser_with_key(app, key)
     owner.wh_user_id = _User.query.filter_by(username="agent1").first().id
     _g.pop("_login_user", None)
@@ -14106,7 +14186,9 @@ def run_all():
                 print(f"  PASS  {name}")
                 passed += 1
             except AssertionError as e:
-                print(f"  FAIL  {name}: {e}")
+                from traceback import extract_tb
+                frame = extract_tb(e.__traceback__)[-1]
+                print(f"  FAIL  {name} ({frame.name}:{frame.lineno}): {e}")
                 failed += 1
             except Exception as e:
                 print(f"  ERROR {name}: {e}")
@@ -14734,45 +14816,56 @@ def test_profile_owner_sees_pages_when_auth_repo_unreadable(app, client):
     pages = _profile_pages_section(r.get_data(as_text=True))
     assert "Charities" in pages and "SecretLedger" in pages, "healthy owner profile lists both pages"
 
-    auth_repo = _repo_path("repobroken", "repobroken", public=False)
-    head = os.path.join(auth_repo, "HEAD")
-    os.rename(head, head + ".bak")
-    try:
-        records = []
+    from unittest.mock import patch
+    import tempfile
+    # Every request gets a new checkout. Route reads to a damaged copy while
+    # leaving the live Git ledger and its public mirror intact.
+    with tempfile.TemporaryDirectory() as broken:
+        auth_repo = os.path.join(broken, "repobroken.git")
+        with repository_transaction(writing=False):
+            shutil.copytree(_repo_path("repobroken", "repobroken"), auth_repo)
+        os.rename(os.path.join(auth_repo, "HEAD"), os.path.join(auth_repo, "HEAD.bak"))
 
-        class _Capture(logging.Handler):
-            def emit(self, record):
-                records.append(record.getMessage())
+        def missing_head(username, slug, public=False):
+            if not public and username == slug == "repobroken":
+                return auth_repo
+            return _repo_path(username, slug, public=public)
 
-        handler = _Capture(level=logging.WARNING)
-        git_logger = logging.getLogger("app.git_sync")
-        git_logger.addHandler(handler)
-        git_sync._reported_repo_failures.clear()
-        try:
-            assert list_files_in_repo("repobroken", "repobroken", public=False) == []
-        finally:
-            git_logger.removeHandler(handler)
-        assert any(auth_repo in msg for msg in records), f"git failure must be logged with the repo path: {records}"
+        with patch.object(git_sync, "_repo_path", missing_head):
+            records = []
 
-        r = _get(owner_browser, "/@repobroken")
-        assert r.status_code == 200
-        html = r.get_data(as_text=True)
-        pages = _profile_pages_section(html)
-        assert "(none yet)" not in pages, "owner must not see (none yet) when the DB knows pages"
-        assert "Charities" in pages and "SecretLedger" in pages, f"owner profile lists both pages from the DB index: {pages[:400]}"
+            class _Capture(logging.Handler):
+                def emit(self, record):
+                    records.append(record.getMessage())
 
-        r = _get(anon, "/@repobroken")
-        assert r.status_code == 200
-        anon_html = r.get_data(as_text=True)
-        assert "Charities" in anon_html, "anonymous mirror still lists the public page"
-        _i = anon_html.find("SecretLedger")
-        assert _i < 0, "anonymous must not see the private page: " + anon_html[max(0, _i - 300):_i + 100]
+            handler = _Capture(level=logging.WARNING)
+            git_logger = logging.getLogger("app.git_sync")
+            git_logger.addHandler(handler)
+            git_sync._reported_repo_failures.clear()
+            try:
+                assert list_files_in_repo("repobroken", "repobroken", public=False) == []
+            finally:
+                git_logger.removeHandler(handler)
+            assert any(auth_repo in msg for msg in records), f"git failure must be logged with the repo path: {records}"
 
-        r = _get(owner_browser, "/@repobroken/repobroken/Charities")
-        assert r.status_code == 200, f"owner page read must fall back, got {r.status_code}"
-        assert "GiveDirectly body text." in r.get_data(as_text=True)
-    finally:
-        os.rename(head + ".bak", head)
+            r = _get(owner_browser, "/@repobroken")
+            assert r.status_code == 200
+            html = r.get_data(as_text=True)
+            pages = _profile_pages_section(html)
+            assert "(none yet)" not in pages, "owner must not see (none yet) when the DB knows pages"
+            assert "Charities" in pages and "SecretLedger" in pages, f"owner profile lists both pages from the DB index: {pages[:400]}"
+
+            r = _get(anon, "/@repobroken")
+            assert r.status_code == 200
+            anon_html = r.get_data(as_text=True)
+            assert "Charities" in anon_html, "anonymous mirror still lists the public page"
+            _i = anon_html.find("SecretLedger")
+            assert _i < 0, "anonymous must not see the private page: " + anon_html[max(0, _i - 300):_i + 100]
+
+            r = _get(owner_browser, "/@repobroken/repobroken/Charities")
+            assert r.status_code == 200, f"owner page read must fall back, got {r.status_code}"
+            assert "GiveDirectly body text." in r.get_data(as_text=True)
+
 
 
 
@@ -14966,8 +15059,10 @@ def test_sidebar_md_write_guard(app, client, key):
     r = client.get("/api/v1/wikis/agent1/nav-guard", headers=h)
     assert r.get_json()["page_count"] == count_before, f"sidebar file must not count as a page: {r.get_json()}"
     from app.git_sync import list_files_in_repo
-    assert ".wikihub/sidebar.md" in list_files_in_repo("agent1", "nav-guard", public=False)
-    assert not any(p.startswith(".wikihub/") for p in list_files_in_repo("agent1", "nav-guard", public=True))
+    with repository_transaction(writing=False):
+        assert ".wikihub/sidebar.md" in list_files_in_repo("agent1", "nav-guard", public=False)
+    with repository_transaction(writing=False):
+        assert not any(p.startswith(".wikihub/") for p in list_files_in_repo("agent1", "nav-guard", public=True))
     zr = _get(app.test_client(), "/@agent1/nav-guard.zip")
     if zr.status_code == 200:
         assert not any(n.startswith(".wikihub/") for n in zipfile.ZipFile(io.BytesIO(zr.data)).namelist())
@@ -15304,8 +15399,10 @@ def test_sidebar_md_hidden_from_history_diff_and_curator(app, client, key):
                     json={"username": "navhistgrantee", "role": "read"}, headers=h)
     assert r.status_code in (200, 201), r.get_data(as_text=True)[:200]
     from app.git_backend import _repo_path
-    repo = _repo_path("agent1", "nav-hist", public=False)
-    shas = subprocess.run(["git", "-C", repo, "log", "--format=%H"], capture_output=True, text=True).stdout.split()
+    with repository_transaction(writing=False):
+        repo = _repo_path("agent1", "nav-hist", public=False)
+        shas = subprocess.run(["git", "-C", repo, "log", "--format=%H"], capture_output=True, text=True).stdout.split()
+    assert shas, "history checks must inspect at least one commit"
     grantee = _login_browser(app, "navhistgrantee")
     for url in ["/@agent1/nav-hist/history", "/api/v1/wikis/agent1/nav-hist/history?limit=100"] + [f"/@agent1/nav-hist/commit/{sha}" for sha in shas]:
         body = _get(grantee, url).get_data(as_text=True)

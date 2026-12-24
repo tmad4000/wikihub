@@ -152,6 +152,7 @@
   "slug": wiki.slug,
   "initialPath": page_path,
   "existingPage": existing_page,
+  "createViaApi": config.get("WIKIHUB_STAGE", False),
   "initialHash": initial_content_hash,
   "isOwner": is_owner
 }|tojson }}</script>

@@ -56,20 +56,27 @@ def hit(key, limit, window_seconds):
     epoch = int(now.timestamp())
     start_epoch = epoch - (epoch % window_seconds)
     window_start = datetime.fromtimestamp(start_epoch, tz=timezone.utc)
-    count = db.session.execute(
-        text(
-            "INSERT INTO rate_limit_buckets (key, window_start, count) VALUES (:k, :w, 1) "
-            "ON CONFLICT (key, window_start) DO UPDATE SET count = rate_limit_buckets.count + 1 "
-            "RETURNING count"
-        ),
-        {"k": key[:200], "w": window_start},
-    ).scalar()
-    if random.random() < 0.01:
-        db.session.execute(
-            text("DELETE FROM rate_limit_buckets WHERE window_start < :cutoff"),
-            {"cutoff": now - timedelta(days=2)},
-        )
-    db.session.commit()
+    # A rejected request rolls back its repository transaction. Its attempt
+    # still counts, without committing any part of the rejected write.
+    from contextlib import nullcontext
+    from flask import g
+    independent = getattr(g, "wiki_tx", None) is not None
+    with (db.engine.begin() if independent else nullcontext(db.session)) as counter:
+        count = counter.execute(
+            text(
+                "INSERT INTO rate_limit_buckets (key, window_start, count) VALUES (:k, :w, 1) "
+                "ON CONFLICT (key, window_start) DO UPDATE SET count = rate_limit_buckets.count + 1 "
+                "RETURNING count"
+            ),
+            {"k": key[:200], "w": window_start},
+        ).scalar()
+        if random.random() < 0.01:
+            counter.execute(
+                text("DELETE FROM rate_limit_buckets WHERE window_start < :cutoff"),
+                {"cutoff": now - timedelta(days=2)},
+            )
+    if not independent:
+        db.session.commit()
     if count > limit:
         return False, start_epoch + window_seconds - epoch
     return True, 0

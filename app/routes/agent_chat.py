@@ -18,6 +18,7 @@ import time
 import uuid
 
 import anthropic
+from app.postgres_git import repo_directory
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from app.acl import can_read, can_write
@@ -768,7 +769,6 @@ def agent_chat():
     # Clean up expired sessions periodically
     _cleanup_expired()
 
-    repos_dir = current_app.config["REPOS_DIR"]
     base_url = request.host_url.rstrip("/")
 
     # Get or create session
@@ -813,7 +813,7 @@ def agent_chat():
 
         clone_path = None
         if owner and wiki_slug:
-            clone_path = _clone_wiki(repos_dir, owner, wiki_slug, work_dir)
+            clone_path = _clone_wiki(repo_directory(owner, wiki_slug), owner, wiki_slug, work_dir)
 
         # Read current page content and file list for system prompt — but ONLY
         # show what the user can read (wikihub-7w40).

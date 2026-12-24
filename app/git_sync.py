@@ -34,11 +34,9 @@ _AUTHOR_ENV = {
 
 
 def _repo_path(username, slug, public=False):
-    repos_dir = current_app.config["REPOS_DIR"]
-    safe_user = "".join(c for c in username if c.isalnum() or c in "-_")
-    safe_slug = "".join(c for c in slug if c.isalnum() or c in "-_")
-    suffix = "-public" if public else ""
-    return os.path.join(repos_dir, safe_user, f"{safe_slug}{suffix}.git")
+    # Resolve one canonical path so restored repos get the same validation as new ones.
+    from app.git_backend import _repo_path as repo_path
+    return repo_path(username, slug, public=public)
 
 
 def _git(repo_path, *args, env=None, input=None):

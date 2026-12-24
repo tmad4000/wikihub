@@ -11,7 +11,11 @@ from flask_wtf.csrf import CSRFProtect
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-db = SQLAlchemy()
+if os.environ.get("WIKIHUB_STORE") == "postgres":
+    from app.postgres_git import WikiSession, session_scope
+    db = SQLAlchemy(session_options={"class_": WikiSession, "scopefunc": session_scope, "join_transaction_mode": "create_savepoint"})
+else:
+    db = SQLAlchemy()
 login_manager = LoginManager()
 csrf = CSRFProtect()
 
@@ -123,12 +127,20 @@ def create_app(config_class="config.Config"):
     from app.routes.auth import init_oauth
     init_oauth(app)
 
+    if os.environ.get("WIKIHUB_STORE") == "postgres":
+        from app.postgres_git import install
+        install(app, db)
+    if os.environ.get("WIKIHUB_STAGE") == "1":
+        from app.staging import install_staging
+        install_staging(app)
+
     from app import moderation
     app.before_request(moderation.before_request)
     app.after_request(moderation.after_request)
 
     from app.canonical_redirect import maybe_redirect
-    app.before_request(maybe_redirect)
+    if os.environ.get("WIKIHUB_STAGE") != "1":
+        app.before_request(maybe_redirect)
 
     def _mark_html_cacheability(response):
         """wikihub-miq4: only anonymous, successful HTML may be kept offline.
@@ -314,8 +326,11 @@ def create_app(config_class="config.Config"):
                 db.session.execute(db.text(ddl))
                 db.session.commit()
         from app.wiki_ops import ensure_official_wiki
-        ensure_official_wiki()
+        if os.environ.get("WIKIHUB_STORE") != "postgres":
+            ensure_official_wiki()
         db.session.commit()
+
+    from app.postgres_git import repository_transaction
 
     @app.cli.group("wikihub")
     def wikihub_cli():
@@ -328,6 +343,7 @@ def create_app(config_class="config.Config"):
         "--no-reset", "no_reset", is_flag=True, default=False,
         help="Update Page rows in place (keeps page ids, stars, proposals) instead of deleting and recreating them.",
     )
+    @repository_transaction(writing=True)
     def reindex_command(wiki_ref=None, all_wikis=False, no_reset=False):
         from app.models import User, Wiki
         from app.wiki_ops import index_repo_pages
@@ -348,6 +364,7 @@ def create_app(config_class="config.Config"):
 
     @wikihub_cli.command("verify")
     @click.argument("wiki_ref")
+    @repository_transaction(writing=False)
     def verify_command(wiki_ref):
         from app.models import User, Wiki
         from app.git_sync import list_files_in_repo
@@ -378,6 +395,7 @@ def create_app(config_class="config.Config"):
     @wikihub_cli.command("activate-custom-domain")
     @click.argument("hostname")
     @click.option("--tls-status", default="active", type=click.Choice(["pending", "active", "error"]))
+    @repository_transaction(writing=True)
     def activate_custom_domain_command(hostname, tls_status):
         """Mark an ownership-verified domain ready after the TLS/DNS cutover."""
         from app.custom_domains import normalize_custom_hostname
@@ -428,6 +446,7 @@ def create_app(config_class="config.Config"):
     @wikihub_cli.command("rebuild-mirrors")
     @click.option("--all", "all_wikis", is_flag=True, default=False)
     @click.argument("wiki_ref", required=False)
+    @repository_transaction(writing=True)
     def rebuild_mirrors_command(all_wikis=False, wiki_ref=None):
         """full rebuild of public mirrors (safety net for incremental updates)."""
         from app.models import User, Wiki
