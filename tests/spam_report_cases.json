@@ -1,0 +1,8 @@
+[
+  {"publisher":"new","label":"review","recent":2,"body":"[a](https://shop.invalid/a) [b](https://shop.invalid/b) [c](https://shop.invalid/c)"},
+  {"publisher":"established","label":"review","recent":12,"body":"[one](https://out.invalid/a) [two](https://out.invalid/b)"},
+  {"publisher":"new","label":"allowed","recent":1,"body":"[project page](https://project.invalid)"},
+  {"publisher":"established","label":"allowed","recent":14,"body":"[ref](https://ref.invalid) [guide](https://guide.invalid) [index](https://index.invalid)"},
+  {"publisher":"new","label":"allowed","recent":2,"body":"[one](https://docs.invalid/a) [two](https://docs.invalid/b) [three](https://docs.invalid/c)"},
+  {"publisher":"established","label":"review","recent":1,"body":"[isolated promotion](https://shop.invalid/offer)"}
+]
