@@ -104,6 +104,11 @@ def create_app(config_class="config.Config"):
     from app.routes.annotations import annotations_bp
     app.register_blueprint(annotations_bp)
 
+    # Private pilot. Register before create_all, outside the CSRF-exempt API.
+    if app.testing and app.config.get("PRIVATE_SPAM_REVIEW") is True:
+        from app.spam_review import review_bp
+        app.register_blueprint(review_bp)
+
     from app.routes.reader_assistant import reader_assistant_bp
     app.register_blueprint(reader_assistant_bp, url_prefix="/api/v1")
 
