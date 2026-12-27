@@ -1,6 +1,7 @@
 """Single-process integration tests on a fresh disposable PostgreSQL database."""
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -82,7 +83,7 @@ class PrivateReview(unittest.TestCase):
 
     def setUp(self):
         from app.models import Page, RateLimitBucket
-        from app.spam_review import ReportCase
+        from app.spam_review import ReportCase, public_revision
         from app.git_sync import sync_page_to_repo, regenerate_public_mirror
         from app.wiki_ops import update_page_metadata
         with self.app.app_context():
@@ -95,7 +96,8 @@ class PrivateReview(unittest.TestCase):
             update_page_metadata(page, text)
             db.session.add(page)
             db.session.commit()
-            self.payload = dict(page_id=page.id, revision=page.content_hash)
+            self.payload = dict(page_id=page.id, revision=public_revision(page, text.encode()))
+            self.initial_hash = page.content_hash
             sync_page_to_repo("writer", "example", path, text)
             regenerate_public_mirror("writer", "example")
 
@@ -105,9 +107,16 @@ class PrivateReview(unittest.TestCase):
             with client.session_transaction() as session:
                 session["_user_id"] = str(self.ids[actor])
                 session["_fresh"] = True
+        if payload is None:
+            payload = self.payload
+        if action == "report" and set(payload) == {"page_id", "revision"}:
+            from app.spam_review import _signer
+            with self.app.app_context():
+                signer = _signer(self.ids.get(actor, 0), payload["page_id"])
+                payload = dict(page_id=payload["page_id"], token=signer.dumps(payload["revision"]))
         headers = {"X-CSRFToken": client.get("/test-only/token").text} if csrf else {}
         return client.post("/review/spam/" + action, headers=headers,
-                           json=self.payload if payload is None else payload)
+                           json=payload)
 
     def queue(self):
         response = self.post("editor", "queue", {})
@@ -131,6 +140,42 @@ class PrivateReview(unittest.TestCase):
             self.assertEqual((reply.status_code, reply.json), (202, {"received": True}))
         with self.app.app_context():
             self.assertEqual(ReportCase.query.count(), 0)
+
+    def test_reader_action_is_bound_to_account_page_and_time(self):
+        from unittest.mock import patch
+        from app.spam_review import ReportCase
+        from app.models import Page
+
+        def read_as(actor):
+            client = self.app.test_client()
+            if actor:
+                with client.session_transaction() as session:
+                    session["_user_id"] = str(self.ids[actor])
+                    session["_fresh"] = True
+            return client.get("/@writer/example/" + self._testMethodName)
+
+        for actor in (None, "writer"):
+            self.assertNotIn(b"data-report-token", read_as(actor).data)
+        html = read_as("reader")
+        self.assertEqual(html.status_code, 200)
+        self.assertIn("private", html.headers["Cache-Control"])
+        self.assertNotIn(b"analytics.ideaflow.app", html.data)
+        token = re.search(rb'data-report-token="([^"]+)"', html.data)[1].decode()
+        data = dict(page_id=self.payload["page_id"], token=token)
+        self.assertEqual(self.post("other", payload=data).status_code, 202)
+        self.assertEqual(self.post("writer").status_code, 202)
+        self.post(payload=dict(data, page_id=123456))
+        self.post(payload=dict(data, token=token + "bad"))
+        with patch("itsdangerous.timed.TimestampSigner.get_timestamp", return_value=4102444800):
+            self.assertEqual(self.post(payload=data).status_code, 202)
+        with self.app.app_context():
+            self.assertEqual(ReportCase.query.count(), 0)
+        self.assertEqual(self.post(payload=data).status_code, 202)
+        self.assertEqual(len(self.queue()), 1)
+        with self.app.app_context():
+            self.db.session.get(Page, data["page_id"]).visibility = "private"
+            self.db.session.commit()
+        self.assertNotIn(b"data-report-token", read_as("reader").data)
 
     def test_parallel_duplicates_and_brigades(self):
         from app.spam_review import Reporter, ReportCase
@@ -212,13 +257,116 @@ class PrivateReview(unittest.TestCase):
                 self.db.session.get(User, self.ids["writer"]).suspended_at = None
                 self.db.session.commit()
 
+    def replace_page(self, body, *, mirror=True):
+        from app.models import Page
+        from app.content_utils import strip_private_bands
+        from app.git_sync import sync_page_to_repo, regenerate_public_mirror
+        from app.spam_review import public_revision
+        from app.wiki_ops import update_page_metadata
+        text = "---\nvisibility: public\n---\n# Example\n" + body
+        with self.app.app_context():
+            page = self.db.session.get(Page, self.payload["page_id"])
+            sync_page_to_repo("writer", "example", page.path, text)
+            update_page_metadata(page, text)
+            self.db.session.commit()
+            if mirror:
+                regenerate_public_mirror("writer", "example")
+            self.payload["revision"] = public_revision(page, strip_private_bands(text).encode())
+            return page.content_hash
+
+    def test_private_sections_cannot_affect_triage(self):
+        from unittest.mock import patch
+        from app.spam_review import ReportCase, link_hint
+        from app.models import Page
+        private = "SecretCanary " + "https://hidden.invalid/deal " * 4
+        for start, end in [
+            ("<!-- private -->", "<!-- /private -->"),
+            ("<!-- private @editor -->", "<!-- /private -->"),
+            ("<!-- private -->\n<!-- private @reader -->", "<!-- /private -->"),
+            ("<!-- private -->", ""),
+        ]:
+            raw = self.replace_page(f"PublicCanary\n{start}\n{private}\n{end}")
+            self.assertNotEqual(raw, self.payload["revision"])
+            self.assertEqual(self.post().status_code, 202)
+            with patch("app.spam_review.link_hint", wraps=link_hint) as hint:
+                items = self.queue()
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["hint"], "manual")
+                self.assertIn("PublicCanary", hint.call_args.args[0])
+                self.assertNotIn("SecretCanary", hint.call_args.args[0])
+                self.assertNotIn("hidden.invalid", hint.call_args.args[0])
+            self.assertNotIn(raw, json.dumps(items))
+            with self.app.app_context():
+                row = ReportCase.query.one()
+                self.assertEqual(row.revision, self.payload["revision"])
+                page = self.db.session.get(Page, row.page_id)
+                self.assertNotIn("secretcanary", str(page.search_vector).lower())
+                self.assertNotIn("SecretCanary", page.excerpt)
+        client = self.app.test_client()
+        search = client.get("/api/v1/search?q=SecretCanary")
+        self.assertEqual(search.status_code, 200)
+        self.assertEqual(search.json["results"], [])
+        for path in ["/api/v1/curation", "/llms-full.txt", "/@writer/example/" + self._testMethodName]:
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(b"SecretCanary", response.data)
+
+    def test_hidden_edit_keeps_case_but_public_edit_invalidates_it(self):
+        from app.spam_review import ReportCase
+        first = self.replace_page("Read this\n<!-- private -->first<!-- /private -->")
+        self.post(payload=dict(self.payload, revision=first))
+        with self.app.app_context():
+            self.assertEqual(ReportCase.query.count(), 0)
+        self.post()
+        initial = self.queue()[0]
+        second = self.replace_page("Read this\n<!-- private -->second<!-- /private -->")
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.queue(), [initial])
+        self.replace_page("Read this too\n<!-- private -->second<!-- /private -->", mirror=False)
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.post().status_code, 202)
+        self.replace_page("Read this too\n<!-- private -->second<!-- /private -->")
+        self.assertEqual(self.queue(), [])
+        data = dict(case_id=initial["case_id"], revision=initial["revision"], outcome="reviewed")
+        self.assertEqual(self.post("editor", "decide", data).status_code, 409)
+
     def test_missing_and_mismatched_mirror(self):
         from unittest.mock import patch
-        for blob in [None, "PRIVATE-MARKER"]:
-            with patch("app.spam_review.read_file_for_viewer", return_value=blob) as read:
-                self.assertEqual(self.post().status_code, 202)
-                self.assertTrue(read.call_args.kwargs["public"])
-                self.assertFalse(read.call_args.kwargs["viewer_is_owner"])
+        from app.spam_review import _git_bytes
+        import subprocess
+        with patch("app.spam_review._git_bytes", side_effect=subprocess.CalledProcessError(1, "git")):
+            self.assertEqual(self.post().status_code, 202)
+
+        def stale(repo, *args):
+            return b"PRIVATE-MARKER" if repo.endswith("-public.git") else _git_bytes(repo, *args)
+        with patch("app.spam_review._git_bytes", side_effect=stale):
+            self.assertEqual(self.post().status_code, 202)
+        self.assertEqual(self.queue(), [])
+
+    def test_changed_head_prevents_decision(self):
+        from unittest.mock import patch
+        from app.spam_review import _head_commit
+        self.post()
+        case = self.queue()[0]
+        data = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
+        seen = set()
+
+        def changed(repo):
+            if repo in seen:
+                return "different"
+            seen.add(repo)
+            return _head_commit(repo)
+        with patch("app.spam_review._head_commit", side_effect=changed):
+            self.assertEqual(self.post("editor", "decide", data).status_code, 409)
+        self.assertEqual(self.queue(), [case])
+
+    def test_encrypted_blocks_and_literal_marker(self):
+        block = chr(96) * 3
+        self.replace_page(f"{block}wikihub-encrypted\n" + "https://hidden.invalid/ " * 4 + f"\n{block}")
+        self.post()
+        self.assertEqual(self.queue()[0]["hint"], "manual")
+        self.replace_page(f"{block}\n<!-- private -->\n{block}")
+        self.post()
         self.assertEqual(self.queue(), [])
 
     def test_withdrawn_page_and_revision(self):
@@ -226,7 +374,7 @@ class PrivateReview(unittest.TestCase):
         self.post()
         case = self.queue()[0]
         decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
-        for visibility, revision in [("private", case["revision"]), ("unlisted", case["revision"]),
+        for visibility, revision in [("private", self.initial_hash), ("unlisted", self.initial_hash),
                                      ("public", "a"*64)]:
             with self.app.app_context():
                 page = self.db.session.get(Page, case["page_id"])

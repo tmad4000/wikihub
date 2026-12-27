@@ -2507,8 +2507,14 @@ def wiki_page(username, slug, page_path):
             page_path=file_path,
             status="pending",
         ).count()
+    spam_report_token = None
+    if ("spam_review" in current_app.blueprints and getattr(page, "id", None)
+            and current_app.testing and current_app.config.get("PRIVATE_SPAM_REVIEW") is True):
+        from app.spam_review import report_token
+        spam_report_token = report_token(page, content)
     return render_template(
         "reader.html",
+        spam_report_token=spam_report_token,
         owner=owner,
         wiki=wiki,
         page=page,

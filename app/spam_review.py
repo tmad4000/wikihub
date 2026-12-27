@@ -3,6 +3,8 @@
 import hashlib
 import hmac
 import re
+import subprocess
+from contextlib import ExitStack
 from collections import Counter
 from datetime import timedelta
 from urllib.parse import urlsplit
@@ -10,11 +12,15 @@ from urllib.parse import urlsplit
 import click
 from flask import Blueprint, current_app, jsonify, request
 from flask_login import current_user
+from itsdangerous import BadData, URLSafeTimedSerializer
 from sqlalchemy.dialects.postgresql import insert
 
 from app import db, rate_limit
 from app.discovery import DISCOVERABLE_VISIBILITIES
-from app.git_sync import read_file_for_viewer
+from app.acl import resolve_visibility
+from app.content_utils import content_for_viewer, parse_markdown_document, strip_encrypted_blocks
+from app.git_sync import _git_bytes, _head_commit, _repo_path, _repo_write_lock
+from app.wiki_ops import load_acl_rules
 from app.models import Page, User, Wiki, utcnow
 from app.page_utils import content_page_path_filter, is_content_page_path
 
@@ -67,12 +73,70 @@ def link_hint(text, recent_pages):
     return "manual"
 
 
-def _public_page(page_id, revision, *, lock=False):
+def public_revision(page, public_bytes):
+    """Bind review to exactly the public mirror bytes, even for privileged readers."""
+    key = _key("public-revision", f"{page.wiki_id}:{page.id}")
+    return hmac.new(key.encode(), public_bytes, "sha256").hexdigest()
+
+
+def _signer(actor, page_id):
+    return URLSafeTimedSerializer(current_app.secret_key, salt=f"report:v1:{actor}:{page_id}")
+
+
+def report_token(page, displayed):
+    """Issue a short-lived action only for the public version the reader saw."""
+    if not current_user.is_authenticated or current_user.id == page.wiki.owner_id:
+        return None
+    revision = public_revision(page, displayed.encode())
+    if _public_page(page.id, revision) is None:
+        return None
+    return _signer(current_user.id, page.id).dumps(revision)
+
+
+def _verified_text(page, wiki, owner, revision, locks):
+    # Writers take the page lock first, then both repository locks through commit.
+    # Git pushes can bypass those locks, so also pin and recheck the two heads.
+    source = _repo_path(owner.username, wiki.slug)
+    mirror = _repo_path(owner.username, wiki.slug, public=True)
+    try:
+        if locks is not None:
+            locks.enter_context(_repo_write_lock(source))
+            locks.enter_context(_repo_write_lock(mirror))
+        heads = _head_commit(source), _head_commit(mirror)
+        if not all(heads):
+            return None
+        raw = _git_bytes(source, "cat-file", "blob", f"{heads[0]}:{page.path}")
+        if hashlib.sha256(raw).hexdigest() != page.content_hash:
+            return None
+        # Only the independently fetched mirror may supply classifier input.
+        public = _git_bytes(mirror, "cat-file", "blob", f"{heads[1]}:{page.path}")
+        expected = content_for_viewer(raw.decode(), viewer_is_owner=False)
+        if expected.encode() != public or re.search(rb"<!--\s*/?\s*private\b", public, re.I):
+            return None
+        text = public.decode()
+        metadata, body = parse_markdown_document(text)
+        rules = load_acl_rules(owner.username, wiki.slug)
+        if resolve_visibility(page.path, rules, metadata.get("visibility")) not in DISCOVERABLE_VISIBILITIES:
+            return None
+        if heads != (_head_commit(source), _head_commit(mirror)):
+            return None
+        if not hmac.compare_digest(public_revision(page, public), revision):
+            return None
+        body = strip_encrypted_blocks(body)
+        if "wikihub-encrypted" in body.casefold():
+            return None
+        return body
+    except (OSError, ValueError, TypeError, subprocess.CalledProcessError):
+        # The normal response cannot distinguish unavailable content from a stale report.
+        return None
+
+
+def _public_page(page_id, revision, *, locks=None):
     query = (db.session.query(Page, Wiki, User)
              .join(Wiki, Page.wiki_id == Wiki.id).join(User, Wiki.owner_id == User.id)
-             .filter(Page.id == page_id, Page.content_hash == revision,
+             .filter(Page.id == page_id,
                      Page.visibility.in_(DISCOVERABLE_VISIBILITIES), User.suspended_at.is_(None)))
-    if lock:
+    if locks is not None:
         query = query.with_for_update(of=Page)
     row = query.one_or_none()
     if not row:
@@ -80,10 +144,8 @@ def _public_page(page_id, revision, *, lock=False):
     page, wiki, owner = row
     if not is_content_page_path(page.path) or not page.path.endswith(".md"):
         return None
-    # Skip missing or divergent mirrors, including raw hashes with private bands.
-    text = read_file_for_viewer(owner.username, wiki.slug, page.path,
-                                viewer_is_owner=False, public=True)
-    if text is None or hashlib.sha256(text.encode()).hexdigest() != revision:
+    text = _verified_text(page, wiki, owner, revision, locks)
+    if text is None:
         return None
     return page, wiki, text
 
@@ -114,27 +176,33 @@ def report():
     allowed, _ = rate_limit.hit("spam:" + _key("quota", actor), 10, 3600)
     data = request.get_json(silent=True)
     receipt = jsonify(received=True), 202
-    if not allowed or not isinstance(data, dict) or set(data) != {"page_id", "revision"}:
+    if not allowed or not isinstance(data, dict) or set(data) != {"page_id", "token"}:
         return receipt
-    page_id, revision = data["page_id"], data["revision"]
-    if (type(page_id) is not int or not 0 < page_id <= 2147483647 or
-            not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision)):
+    page_id, token = data["page_id"], data["token"]
+    if type(page_id) is not int or not 0 < page_id <= 2147483647 or not isinstance(token, str):
         return receipt
-    target = _public_page(page_id, revision, lock=True)
-    if target is None:
+    try:
+        revision = _signer(actor, page_id).loads(token, max_age=900)
+    except (BadData, ValueError):
         return receipt
-    page, wiki, _ = target
-    now = utcnow()
-    case = ReportCase.query.filter_by(wiki_id=wiki.id, page_id=page.id, revision=revision).first()
-    if case is None:
-        case = ReportCase(wiki_id=wiki.id, page_id=page.id, revision=revision,
-                          opened_at=now, expires_at=now + timedelta(days=7))
-        db.session.add(case)
-        db.session.flush()
-    if case.outcome is None and case.expires_at > now:
-        db.session.execute(insert(Reporter).values(
-            case_id=case.id, token=_key(case.id, actor)).on_conflict_do_nothing())
-    db.session.commit()
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+        return receipt
+    with ExitStack() as locks:
+        target = _public_page(page_id, revision, locks=locks)
+        if target is None or target[1].owner_id == actor:
+            return receipt
+        page, wiki, _ = target
+        now = utcnow()
+        case = ReportCase.query.filter_by(wiki_id=wiki.id, page_id=page.id, revision=revision).first()
+        if case is None:
+            case = ReportCase(wiki_id=wiki.id, page_id=page.id, revision=revision,
+                              opened_at=now, expires_at=now + timedelta(days=7))
+            db.session.add(case)
+            db.session.flush()
+        if case.outcome is None and case.expires_at > now:
+            db.session.execute(insert(Reporter).values(
+                case_id=case.id, token=_key(case.id, actor)).on_conflict_do_nothing())
+        db.session.commit()
     return receipt
 
 
@@ -176,16 +244,17 @@ def decide():
     case = (ReportCase.query.filter_by(id=data["case_id"])
             .with_for_update(key_share=True).one_or_none())
     if case and not case.outcome and case.revision == data["revision"]:
-        target = _public_page(case.page_id, case.revision, lock=True)
-        now = utcnow()
-        conflict = db.session.get(Reporter, (case.id, _key(case.id, current_user.id)))
-        if (target and target[1].id == case.wiki_id and now < case.expires_at
-                and not conflict and target[1].owner_id != current_user.id):
-            case.outcome = data["outcome"]
-            case.editor_id = current_user.id
-            case.decided_at = now
-            db.session.commit()
-            return jsonify(recorded=True)
+        with ExitStack() as locks:
+            target = _public_page(case.page_id, case.revision, locks=locks)
+            now = utcnow()
+            conflict = db.session.get(Reporter, (case.id, _key(case.id, current_user.id)))
+            if (target and target[1].id == case.wiki_id and now < case.expires_at
+                    and not conflict and target[1].owner_id != current_user.id):
+                case.outcome = data["outcome"]
+                case.editor_id = current_user.id
+                case.decided_at = now
+                db.session.commit()
+                return jsonify(recorded=True)
     return jsonify(error="unavailable"), 409
 
 

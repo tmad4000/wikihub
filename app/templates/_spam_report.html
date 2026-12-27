@@ -1,0 +1,38 @@
+<details style="margin-top:1.5rem;max-width:62ch;overflow-wrap:anywhere;color:var(--text-secondary);font-size:0.875rem;line-height:1.6">
+  <summary style="cursor:pointer;padding:0.625rem 0">Report suspected spam</summary>
+  <p style="margin:0.375rem 0 0.875rem">Ask WikiHub editors to review the version of <strong>{{ page.title or page.path }}</strong> you’re reading.
+    Editors won’t see your name. WikiHub keeps a code linked to your account to prevent duplicate reports.
+    This action won’t notify the owner or change the page.</p>
+  <button type="button" class="action-btn" style="min-height:44px;margin-right:0.5rem" data-report-token="{{ spam_report_token }}">Send report</button>
+  <span role="status" aria-live="polite" style="display:block;margin-top:0.5rem"></span>
+</details>
+<script>
+(() => {
+  const panel = document.currentScript.previousElementSibling;
+  const button = panel.querySelector('button');
+  const status = panel.querySelector('[role="status"]');
+  button.addEventListener('click', async () => {
+    if (button.getAttribute('aria-disabled') === 'true') return;
+    button.setAttribute('aria-disabled', 'true');
+    status.textContent = ' Sending…';
+    try {
+      const response = await fetch('/review/spam/report', {
+        method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+        referrerPolicy: 'no-referrer', credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json',
+                  'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content},
+        body: JSON.stringify({page_id: {{ page.id | tojson }}, token: button.dataset.reportToken})
+      });
+      if (response.status === 202) {
+        status.textContent = ' WikiHub received your request. Review is not guaranteed.';
+      } else if (response.status === 429) {
+        status.textContent = ' Please try again later.';
+      } else {
+        status.textContent = ' Reload the page and check that you’re signed in.';
+      }
+    } catch {
+      status.textContent = ' We couldn’t confirm delivery. Reload before trying again.';
+    }
+  });
+})();
+</script>

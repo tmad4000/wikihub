@@ -278,7 +278,9 @@ Rollout to production is a separate, operator-run step: see `ops/curation-rollou
 
 The test harness enables this prototype only with both `TESTING=True` and `PRIVATE_SPAM_REVIEW=True`.
 Never enable testing on a running service. The normal application does not register this blueprint.
-This change adds no production migration, reader controls, automatic judgments or notification delivery.
+A signed-in reader can expand **Report suspected spam** below an eligible public article and choose **Send report**.
+Owners and anonymous readers have no report action. The pilot suppresses analytics on pages with the action.
+It adds no production migration, automatic judgments or notification delivery.
 
 Run `python tests/test_spam_review.py` with the project dependencies and `WORKER_TEST_DATABASE_URL` pointing
 to an isolated PostgreSQL 16 test cluster. Use a test role that can create a database and install pg_trgm.
@@ -289,7 +291,7 @@ The pilot accepts JSON POST requests with a session and an X-CSRFToken header.
 
 | Route | Input | Behavior |
 | --- | --- | --- |
-| /review/spam/report | page_id, revision | A generic 202 acknowledges the attempt. This does not confirm eligibility, persistence or an existing report. |
+| /review/spam/report | page_id, token | A generic 202 acknowledges the attempt. This does not confirm eligibility, persistence or an existing report. |
 | /review/spam/queue | optional after cursor | Editors receive up to 25 pending items. Continue while after has a value, even for an empty page. |
 | /review/spam/decide | case_id, revision, outcome | An editor can record permitted, insufficient or reviewed once. No outcome creates or changes a judgment. |
 
@@ -299,9 +301,19 @@ A shared hourly bucket limits each reporter to ten attempts. A case groups every
 page ID and revision. The queue orders cases by insertion and never displays counts, excerpts or reporter IDs.
 Case-specific keyed tokens identify duplicate reporters. Keep the test secret stable during each run.
 
-The application checks the public mirror against the indexed revision at intake, listing and decision.
-A missing or mismatched mirror prevents review. This includes pages where band stripping changes the raw hash.
-Edits do not transfer a report. Seven days after intake the case leaves the queue.
+The reader receives a signed token for the current account, page and public content. It expires after 15 minutes.
+The editor queue uses a separate keyed revision over the wiki ID, page ID and public bytes.
+The review tables never store the source hash. The server validates the indexed hash against the source blob,
+checks current visibility and compares the stripped source with the public mirror byte for byte.
+It skips missing or divergent copies and residual private markers, including literal examples in code blocks.
+Only the public body reaches the link rule. The rule skips encrypted sections and frontmatter.
+
+The source and mirror checks run when rendering the control, receiving a report, listing cases and recording decisions.
+Writers hold the page and repository locks through commit. Direct Git pushes can bypass repository locks.
+The pilot rechecks both heads, but cannot guarantee an atomic Git and database snapshot.
+Private-only edits preserve the case. A public edit hides the case. Restoring identical public bytes
+on the same page can restore the same pending case within its original window. No public action follows.
+Seven days after intake the case leaves the queue.
 The test CLI command `spam_review purge` previews cleanup. With `--execute` it deletes expired cases,
 including their audit fields and reporter tokens. The pilot runs no scheduler.
 
