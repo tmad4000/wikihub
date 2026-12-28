@@ -129,7 +129,7 @@ class PrivateReview(unittest.TestCase):
         from app.spam_review import ReportCase
         self.assertEqual(self.post(csrf=False).status_code, 400)
         self.assertEqual(self.post(None).status_code, 401)
-        self.assertEqual(self.post("reader", "queue").status_code, 403)
+        self.assertEqual(self.post("reader", "queue").status_code, 404)
         with self.app.app_context():
             self.db.session.get(User, self.ids["barred"]).suspended_at = utcnow()
             self.db.session.commit()
@@ -176,6 +176,86 @@ class PrivateReview(unittest.TestCase):
             self.db.session.get(Page, data["page_id"]).visibility = "private"
             self.db.session.commit()
         self.assertNotIn(b"data-report-token", read_as("reader").data)
+
+    def test_editor_shell_and_revocation(self):
+        from unittest.mock import patch
+        self.post()
+        client = self.app.test_client()
+        path = "/review/spam/"
+        self.assertEqual(client.get(path).status_code, 404)
+        with client.session_transaction() as session:
+            session["_user_id"] = str(self.ids["editor"])
+            session["_fresh"] = True
+        shell = client.get(path)
+        self.assertEqual(shell.status_code, 200)
+        self.assertIn("no-store", shell.headers["Cache-Control"])
+        self.assertIn("frame-ancestors 'none'", shell.headers["Content-Security-Policy"])
+        self.assertEqual(shell.headers["Referrer-Policy"], "no-referrer")
+        for marker in ("analytics", "guide.invalid", "case_id", self.payload["revision"]):
+            self.assertNotIn(marker, shell.text)
+        token = re.search(r'name="csrf-token" content="([^"]+)"', shell.text)[1]
+        headers = {"X-CSRFToken": token}
+        case = client.post(path + "queue", json={}, headers=headers).json["items"][0]
+        key = dict(case_id=case["case_id"], revision=case["revision"])
+        self.assertNotEqual(key["revision"], self.payload["revision"])
+        self.assertEqual(client.post(path + "preview", json=key).status_code, 400)
+        with patch.dict(self.app.config, SPAM_REVIEW_EDITOR_IDS=set()):
+            self.assertEqual(client.get(path).status_code, 404)
+            for action in ("queue", "preview", "decide"):
+                self.assertEqual(client.post(path + action, json=key, headers=headers).status_code, 404)
+
+    def test_preview_filters_and_rechecks(self):
+        body = ("Read\u202e this\u200b <img src=/test>\n<!-- private -->SecretCanary<!-- /private -->\n"
+                + chr(96)*3 + "wikihub-encrypted\nHiddenCanary\n" + chr(96)*3 + "\n" + "a"*17000)
+        self.replace_page(body)
+        self.post()
+        case = self.queue()[0]
+        key = dict(case_id=case["case_id"], revision=case["revision"])
+        response = self.post("editor", "preview", key)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response.headers["Cache-Control"])
+        self.assertTrue(response.json["truncated"])
+        self.assertIn("Read[U+202E] this[U+200B]", response.json["text"])
+        self.assertNotIn("Canary", response.text)
+        self.assertNotIn("visibility:", response.text)
+        self.replace_page("Changed")
+        self.assertEqual(self.post("editor", "preview", key).status_code, 409)
+        self.assertEqual(self.post("editor", "decide", dict(key, outcome="reviewed")).status_code, 409)
+
+    def test_two_editors_cannot_share_keys_or_overwrite(self):
+        from unittest.mock import patch
+        self.post()
+        with patch.dict(self.app.config, SPAM_REVIEW_EDITOR_IDS=set(self.ids.values())):
+            self.assertEqual(self.post("writer", "queue", {}).json["items"], [])
+            self.assertEqual(self.post("reader", "queue", {}).json["items"], [])
+
+            def key(actor):
+                case = self.post(actor, "queue", {}).json["items"][0]
+                return dict(case_id=case["case_id"], revision=case["revision"])
+
+            first, second = key("editor"), key("other")
+            self.assertEqual(self.post("other", "preview", first).status_code, 409)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replies = [pool.submit(self.post, actor, "decide", dict(ref, outcome="permitted"))
+                           for actor, ref in (("editor", first), ("other", second))]
+                self.assertEqual(sorted(r.result().status_code for r in replies), [200, 409])
+            self.assertEqual(self.post("editor", "preview", first).status_code, 409)
+
+    def test_empty_batch_keeps_cursor(self):
+        from app.models import utcnow
+        from app.spam_review import ReportCase
+        with self.app.app_context():
+            for i in range(25):
+                self.db.session.add(ReportCase(page_id=999999, wiki_id=self.wiki, revision=f"{i:064x}",
+                                               opened_at=utcnow(), expires_at=utcnow()+timedelta(days=1)))
+            self.db.session.commit()
+        self.post()
+        first = self.post("editor", "queue", {}).json
+        self.assertEqual(first["items"], [])
+        self.assertIsNotNone(first["after"])
+        second = self.post("editor", "queue", {"after": first["after"]}).json
+        self.assertEqual(len(second["items"]), 1)
+        self.assertIsNone(second["after"])
 
     def test_parallel_duplicates_and_brigades(self):
         from app.spam_review import Reporter, ReportCase
@@ -230,9 +310,10 @@ class PrivateReview(unittest.TestCase):
         self.assertEqual(before, snapshot())
         case = self.queue()[0]
         data = dict(case_id=case["case_id"], revision=case["revision"], outcome="permitted")
-        self.assertEqual(self.post("reader", "decide", data).status_code, 403)
+        self.assertEqual(self.post("reader", "decide", data).status_code, 404)
         self.assertEqual(self.post("editor", "decide", data).status_code, 200)
-        self.assertEqual(self.post("editor", "decide", data).status_code, 409)
+        self.assertEqual(self.post("editor", "decide", data).status_code, 200)
+        self.assertEqual(self.post("editor", "decide", dict(data, outcome="reviewed")).status_code, 409)
         self.post("other")
         self.assertEqual(self.queue(), [])
         self.assertEqual(before, snapshot())
@@ -243,8 +324,12 @@ class PrivateReview(unittest.TestCase):
 
     def test_conflicts_and_suspension(self):
         from app.models import User, utcnow
-        self.post("editor")
+        self.post()
         case = self.queue()[0]
+        self.post("editor")
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.post("editor", "preview", dict(case_id=case["case_id"],
+                                                           revision=case["revision"])).status_code, 409)
         decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
         self.assertEqual(self.post("editor", "decide", decision).status_code, 409)
         with self.app.app_context():

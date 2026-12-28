@@ -10,7 +10,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 import click
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, render_template, request
 from flask_login import current_user
 from itsdangerous import BadData, URLSafeTimedSerializer
 from sqlalchemy.dialects.postgresql import insert
@@ -154,17 +154,25 @@ def _public_page(page_id, revision, *, locks=None):
 def _session():
     if not current_app.testing or not current_app.config.get("PRIVATE_SPAM_REVIEW"):
         return jsonify(error="not_found"), 404
-    if not current_user.is_authenticated or current_user.is_suspended:
-        return jsonify(error="sign_in_required"), 401
-    if request.endpoint != "spam_review.report":
-        if current_user.id not in current_app.config.get("SPAM_REVIEW_EDITOR_IDS", ()):
-            return jsonify(error="forbidden"), 403
+    signed_in = current_user.is_authenticated and not current_user.is_suspended
+    if request.endpoint == "spam_review.report":
+        if not signed_in:
+            return jsonify(error="sign_in_required"), 401
+    elif not signed_in or current_user.id not in current_app.config.get("SPAM_REVIEW_EDITOR_IDS", ()):
+        return jsonify(error="not_found"), 404
     request.max_content_length = 2048
 
 
 @review_bp.after_request
 def _private(response):
     response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    )
     response.vary.add("Cookie")
     return response
 
@@ -206,6 +214,24 @@ def report():
     return receipt
 
 
+@review_bp.get("/")
+def editor():
+    return render_template("spam_review.html")
+
+
+def _editor_revision(case):
+    return _key(f"review:{case.id}:{case.revision}", current_user.id)
+
+
+def _eligible(case, *, locks=None):
+    target = _public_page(case.page_id, case.revision, locks=locks)
+    if not target or target[1].id != case.wiki_id or target[1].owner_id == current_user.id:
+        return None
+    if case.expires_at <= utcnow() or db.session.get(Reporter, (case.id, _key(case.id, current_user.id))):
+        return None
+    return target
+
+
 @review_bp.post("/queue")
 def queue():
     data = request.get_json(silent=True)
@@ -218,44 +244,57 @@ def queue():
              .order_by(ReportCase.id).limit(26).all())
     items = []
     for case in cases[:25]:
-        target = _public_page(case.page_id, case.revision)
+        target = _eligible(case)
         if not target:
             continue
         page, wiki, text = target
-        if wiki.id != case.wiki_id:
-            continue
         recent = (Page.query.filter(Page.wiki_id == wiki.id, Page.created_at > now - timedelta(days=1),
                                     Page.visibility.in_(DISCOVERABLE_VISIBILITIES),
                                     content_page_path_filter(Page.path)).limit(10).count())
-        items.append(dict(case_id=case.id, page_id=page.id, revision=case.revision,
+        items.append(dict(case_id=case.id, page_id=page.id, revision=_editor_revision(case),
                           hint=link_hint(text, recent), expires_at=case.expires_at.isoformat()))
     return jsonify(items=items, after=cases[24].id if len(cases) > 25 else None)
 
 
-@review_bp.post("/decide")
-def decide():
+@review_bp.post("/preview")
+@review_bp.post("/decide", defaults={"deciding": True})
+def review_case(deciding=False):
     data = request.get_json(silent=True)
-    if (not isinstance(data, dict) or set(data) != {"case_id", "revision", "outcome"} or
+    fields = {"case_id", "revision"}
+    if deciding:
+        fields.add("outcome")
+    if (not isinstance(data, dict) or set(data) != fields or
             type(data["case_id"]) is not int or not 0 < data["case_id"] < 2**63 or
-            data["outcome"] not in ("permitted", "insufficient", "reviewed")):
-        return jsonify(error="invalid_decision"), 400
-    # A non-key update lock permits concurrent reporter FK checks. The page
-    # lock below serializes intake. Refresh the conflict check after that lock.
+            not isinstance(data["revision"], str) or not re.fullmatch("[0-9a-f]{64}", data["revision"]) or
+            (deciding and data["outcome"] not in ("permitted", "insufficient", "reviewed"))):
+        return jsonify(error="invalid_request"), 400
+    # Serialize preview and decision against other reviews. The non-key lock
+    # permits reporter FK checks. Recheck conflicts after taking the page lock.
     case = (ReportCase.query.filter_by(id=data["case_id"])
             .with_for_update(key_share=True).one_or_none())
-    if case and not case.outcome and case.revision == data["revision"]:
-        with ExitStack() as locks:
-            target = _public_page(case.page_id, case.revision, locks=locks)
-            now = utcnow()
-            conflict = db.session.get(Reporter, (case.id, _key(case.id, current_user.id)))
-            if (target and target[1].id == case.wiki_id and now < case.expires_at
-                    and not conflict and target[1].owner_id != current_user.id):
-                case.outcome = data["outcome"]
-                case.editor_id = current_user.id
-                case.decided_at = now
-                db.session.commit()
+    unavailable = jsonify(error="unavailable"), 409
+    if not case or not hmac.compare_digest(_editor_revision(case), data["revision"]):
+        return unavailable
+    with ExitStack() as locks:
+        target = _eligible(case, locks=locks)
+        if not target:
+            return unavailable
+        if case.outcome:
+            # Only an exact replay by the committing editor can recover a lost receipt.
+            if deciding and case.editor_id == current_user.id and case.outcome == data["outcome"]:
                 return jsonify(recorded=True)
-    return jsonify(error="unavailable"), 409
+            return unavailable
+        if not deciding:
+            text = target[2]
+            limit = 16384
+            excerpt = re.sub(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]",
+                             lambda m: f"[U+{ord(m[0]):04X}]", text[:limit])
+            return jsonify(text=excerpt, truncated=len(text) > limit)
+        case.outcome = data["outcome"]
+        case.editor_id = current_user.id
+        case.decided_at = utcnow()
+        db.session.commit()
+        return jsonify(recorded=True)
 
 
 @review_bp.cli.command("purge")

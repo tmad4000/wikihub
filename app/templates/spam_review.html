@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <meta name="format-detection" content="telephone=no,email=no,address=no">
+  <title>Private review · WikiHub</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/spam-review.css') }}">
+  <script defer src="{{ url_for('static', filename='js/spam-review.js') }}"></script>
+</head>
+<body>
+  <main>
+    <header><strong>WikiHub</strong><span>Editor pilot</span></header>
+    <h1>Private review</h1>
+    <p>Review reports of possible spam. Your decision closes the report without changing the public page or its ranking.</p>
+    <p id="status" role="status"></p>
+    <noscript>Enable JavaScript to review reports.</noscript>
+    <section id="queue" aria-label="Pending reports"></section>
+    <section id="detail" hidden>
+      <h2 tabindex="-1"></h2>
+      <p id="scope"></p>
+      <pre tabindex="0" aria-label="Public page text"></pre>
+      <form autocomplete="off">
+        <fieldset>
+          <legend>Record a private decision</legend>
+          <label><input type="radio" name="outcome" value="permitted" required> The links follow the policy.</label>
+          <label><input type="radio" name="outcome" value="insufficient"> I need more evidence to assess this page.</label>
+          <label><input type="radio" name="outcome" value="reviewed"> I found a concern. This records it privately.</label>
+        </fieldset>
+        <button class="primary" type="submit">Save decision</button>
+      </form>
+    </section>
+    <nav aria-label="Queue controls">
+      <button id="back" hidden>Back to queue</button>
+      <button id="more" hidden>Load more</button>
+      <button id="refresh">Refresh queue</button>
+    </nav>
+    <footer>WikiHub · {{ app_version }}</footer>
+  </main>
+</body>
+</html>

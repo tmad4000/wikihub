@@ -38,6 +38,13 @@ jobs:
       - run: python tests/test_directory_scaling.py
       - run: python tests/test_reader_scaling.py
       - run: python tests/test_reader_acl_privacy.py
+      - name: Verify private spam review with synthetic repositories
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/review.gitconfig
+        run: |
+          git config --file "$GIT_CONFIG_GLOBAL" user.name "Review fixture"
+          git config --file "$GIT_CONFIG_GLOBAL" user.email fixture@example.invalid
+          python tests/test_spam_review.py
   e2e:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, gcp]
