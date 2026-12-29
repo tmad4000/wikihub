@@ -334,3 +334,36 @@ It runs for both new and established publishers. It never selects or suppresses 
 The six labeled examples include a benign documentation page with repeated links and an isolated promotion.
 The hint flags two of three review examples and one of three allowed examples.
 These examples test the rule and its limitations. They cannot estimate real-world accuracy.
+
+### Offline link placement experiment
+
+The public mirror keeps a single snapshot. An earlier report would be a poor substitute for a public revision history.
+A comparison could reveal another report even after its author withdrew it.
+The experiment in `tests/spam_placement.py` accepts pairs of synthetic, stripped bodies in memory.
+It never looks up a past revision, stores a host, or changes the editor queue.
+
+The experiment counts explicit Markdown links in top-level paragraphs.
+It groups links by host and counts distinct paths, ignoring queries and fragments.
+It flags a new cluster of three paths on one host within a paragraph.
+It also flags two hosts whose clusters of two or more paths shift into the first paragraph.
+Missing bodies, bodies over 16,384 characters and pages without prose produce an insufficient result.
+A quiet result says only that neither rule matched.
+
+The suite compares three rules on the same twelve examples in `tests/spam_placement_cases.json`.
+Each group has three examples. The existing hint uses one recent page throughout.
+The middle column of results isolates the effect of parsing Markdown and counting clusters without history.
+
+| Synthetic examples | Existing hint | Paragraph rule on latest text | Paired revisions |
+| --- | ---: | ---: | ---: |
+| New publisher, review warranted | 1/3 | 2/3 | 2/3 |
+| Established publisher, review warranted | 1/3 | 2/3 | 2/3 |
+| New publisher, allowed links flagged | 2/3 | 0/3 | 0/3 |
+| Established publisher, allowed links flagged | 3/3 | 2/3 | 1/3 |
+
+Both paragraph rules caught four of six review cases and missed two isolated promotions.
+The earlier revision helped only with a preexisting documentation index. Both rules flagged a new documentation paragraph.
+These constructed cases do not justify keeping history. Test more benign edits before considering a queue change.
+
+The integration suite also compares anonymous search results and both public agent indexes byte for byte
+before a report, after intake and after a private decision. This checks the exported inputs only.
+It does not exercise a downstream embedding service.

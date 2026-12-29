@@ -18,6 +18,38 @@ from flask_wtf.csrf import generate_csrf
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+class SyntheticPlacement(unittest.TestCase):
+    def test_labeled_pairs(self):
+        from spam_placement import compare_placement, current_placement
+        from app.spam_review import link_hint
+
+        cases = json.loads(Path(__file__).with_name("spam_placement_cases.json").read_text())
+        results = {}
+        for case in cases:
+            signal = compare_placement(case["before"], case["after"])
+            with self.subTest(case=case["case"]):
+                self.assertIn(signal, ("changed", "no_signal"))
+                self.assertEqual(compare_placement(case["after"], case["after"]), "no_signal")
+            baseline = link_hint(case["after"], recent_pages=1) == "repeated-links"
+            control = current_placement(case["after"])
+            group = results.setdefault((case["publisher"], case["label"]), [0, 0, 0, 0])
+            group[0] += 1
+            group[1] += baseline
+            group[2] += control == "present"
+            group[3] += signal == "changed"
+        # Each row counts examples, current hints, matched controls and pair signals.
+        self.assertEqual(results, {
+            ("new", "review"): [3, 1, 2, 2], ("established", "review"): [3, 1, 2, 2],
+            ("new", "allowed"): [3, 2, 0, 0], ("established", "allowed"): [3, 3, 2, 1],
+        })
+
+    def test_missing_or_incomplete_pairs_abstain(self):
+        from spam_placement import compare_placement
+        for missing in (None, "", " ", "# Heading only", "x" * 16385):
+            self.assertEqual(compare_placement(missing, "Example"), "insufficient")
+            self.assertEqual(compare_placement("Example", missing), "insufficient")
+
+
 class PrivateReview(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -281,6 +313,69 @@ class PrivateReview(unittest.TestCase):
         self.assertEqual(self.queue(), [])
         self.post("other")
         self.assertEqual(len(self.queue()), 1)
+
+    def test_offline_pair_uses_only_verified_public_bodies(self):
+        from app.spam_review import _public_page, ReportCase
+        from spam_placement import compare_placement
+
+        def capture():
+            with self.app.app_context():
+                target = _public_page(**self.payload)
+                return target[2] if target else None
+
+        baseline = capture()
+        links = " ".join(f"[Offer](https://shop.invalid/{i})" for i in range(3))
+        fence = chr(96) * 3
+        self.replace_page(f"[Guide](https://guide.invalid)\n<!-- private -->{links}<!-- /private -->\n"
+                          f"{fence}wikihub-encrypted\n{links}\n{fence}")
+        hidden = capture()
+        self.assertNotIn("shop.invalid", hidden)
+        self.assertEqual(compare_placement(baseline, hidden), "no_signal")
+        self.replace_page(links, mirror=False)
+        self.assertEqual(compare_placement(hidden, capture()), "insufficient")
+        self.replace_page(links)
+        self.assertEqual(compare_placement(hidden, capture()), "changed")
+        with self.app.app_context():
+            self.assertEqual(ReportCase.query.count(), 0)
+        self.assertEqual(self.queue(), [])
+
+    def test_anonymous_exports_and_search_order_survive_review(self):
+        from app.models import Page
+        from app.wiki_ops import update_page_metadata
+        from app.git_sync import sync_page_to_repo, regenerate_public_mirror
+
+        self.replace_page("PlacementProbe PlacementProbe\n<!-- private -->SecretCanary<!-- /private -->")
+        # Keep the query out of both titles so the repeated body term leads.
+        peer = "control.md"
+        text = "---\nvisibility: public\n---\nPlacementProbe"
+        with self.app.app_context():
+            page = Page(wiki_id=self.wiki, path=peer, visibility="public")
+            update_page_metadata(page, text)
+            self.db.session.add(page)
+            self.db.session.commit()
+            sync_page_to_repo("writer", "example", peer, text)
+            regenerate_public_mirror("writer", "example")
+
+        def snapshot():
+            client = self.app.test_client()
+            responses = [client.get(url) for url in ("/llms-full.txt", "/@writer/example/llms-full.txt",
+                                                     "/api/v1/search?q=PlacementProbe")]
+            for response in responses:
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(self._testMethodName, response.text)
+                self.assertNotIn("SecretCanary", response.text)
+            self.assertEqual([row["page"] for row in responses[-1].json["results"]],
+                             [self._testMethodName + ".md", peer])
+            return [response.data for response in responses]
+
+        before = snapshot()
+        self.post()
+        self.assertEqual(snapshot(), before)
+        case = self.queue()[0]
+        self.assertNotIn(case["revision"].encode(), b"".join(before))
+        decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
+        self.assertEqual(self.post("editor", "decide", decision).status_code, 200)
+        self.assertEqual(snapshot(), before)
 
     def test_public_state_and_decision(self):
         from app.discovery import discoverable_wiki_ids
