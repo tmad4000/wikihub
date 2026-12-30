@@ -509,7 +509,9 @@ a:hover { text-decoration: underline; }
 </style>
 {% block head %}{% endblock %}
 <meta name="csrf-token" content="{{ csrf_token() }}">
+{% if not spam_report_token|default(false) %}
 <script async src="https://analytics.ideaflow.app/ideaflow.js" data-product="wikihub" data-respect-dnt="true" data-privacy="strict"></script>
+{% endif %}
 </head>
 <body>
 {% include '_nav.html' %}

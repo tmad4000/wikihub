@@ -273,3 +273,109 @@ These belong to other workstreams or later steps:
 - the reader sidebar showing `/api/about`.
 
 Rollout to production is a separate, operator-run step: see `ops/curation-rollout-2026-11.md`.
+
+## Private report pilot (noos-4p49.3)
+
+The test harness enables this prototype only with both `TESTING=True` and `PRIVATE_SPAM_REVIEW=True`.
+Never enable testing on a running service. The normal application does not register this blueprint.
+A signed-in reader can expand **Report suspected spam** below an eligible public article and choose **Send report**.
+Owners and anonymous readers have no report action. The pilot suppresses analytics on pages with the action.
+It adds no production migration, automatic judgments or notification delivery.
+
+Run `python tests/test_spam_review.py` with the project dependencies and `WORKER_TEST_DATABASE_URL` pointing
+to an isolated PostgreSQL 16 test cluster. Use a test role that can create a database and install pg_trgm.
+The script creates and drops a random database and temporary Git repositories. Run it in its own process.
+It exercises the browser session and CSRF paths through Flask's test client.
+
+Allowlisted editors open `/review/spam/` inside the test harness. The shell has no case data or analytics.
+The editor selects a case to fetch plain public text. The preview marks truncation after 16,384 characters
+and exposes common invisible direction and spacing controls. The browser inserts text without interpreting markup.
+A new request clears the previous preview. Expiry, errors and page exit also clear it.
+The browser keeps case references out of URLs and persistent storage.
+
+The pilot accepts JSON POST requests with a session and an X-CSRFToken header.
+
+| Route | Input | Behavior |
+| --- | --- | --- |
+| /review/spam/report | page_id, token | A generic 202 acknowledges the attempt. This does not confirm eligibility, persistence or an existing report. |
+| /review/spam/queue | optional after cursor | Editors receive up to 25 pending items. Continue while after has a value, even for an empty page. |
+| /review/spam/preview | case_id, revision | An eligible editor can inspect the current public body without frontmatter or encrypted sections. |
+| /review/spam/decide | case_id, revision, outcome | An editor can record permitted, insufficient or reviewed once. No outcome creates or changes a judgment. |
+
+Only numeric user IDs in the test config's `SPAM_REVIEW_EDITOR_IDS` can read or decide cases.
+The queue excludes the editor’s own pages and reports. The server binds each revision token to the editor and case.
+Preview and decision requests lock the case and recheck eligibility. The application records the editor and decision time.
+An identical retry by the same eligible editor returns the receipt without rewriting the decision.
+Another editor or a changed outcome gets the same unavailable response as a stale case.
+The editor can mark links as policy compliant (`permitted`), record a lack of evidence (`insufficient`),
+or privately note a concern (`reviewed`). All three choices close the report. None constitutes a public finding.
+A shared hourly bucket limits each reporter to ten attempts. A case groups every report for the same wiki,
+page ID and revision. The queue orders cases by insertion and never displays counts, excerpts or reporter IDs.
+Case-specific keyed tokens identify duplicate reporters. Keep the test secret stable during each run.
+
+After the server verifies the public target, intake uses the same three SQL statements for each attempt.
+The first conditionally creates the case. The second reads its ID. The third adds a reporter only while the case
+is open and unexpired. Duplicate attempts skip sequence allocation and preserve the original deadline.
+PostgreSQL uses the default READ COMMITTED isolation level. The expiry check uses the database clock after lock waits.
+A retained expired case rejects new reports. After purge, a new report can open a fresh case.
+The tests compare SQL structure, response bytes and stable headers across first, repeat, additional, decided
+and expired reports. They also race a report against a decision by the same editor in both orders.
+This design removes a conditional database round trip. It does not guarantee constant response times.
+Lock waits, actual writes, quota checks and ineligible targets can still take different amounts of time.
+
+The reader receives a signed token for the current account, page and public content. It expires after 15 minutes.
+The private case uses a separate keyed revision over the wiki ID, page ID and public bytes.
+The review tables never store the source hash. The server validates the indexed hash against the source blob,
+checks current visibility and compares the stripped source with the public mirror byte for byte.
+It skips missing or divergent copies and residual private markers, including literal examples in code blocks.
+Only the public body reaches the link rule. The rule skips encrypted sections and frontmatter.
+
+The source and mirror checks run when rendering the control, receiving a report, listing cases, previewing text and recording decisions.
+Writers hold the page and repository locks through commit. Direct Git pushes can bypass repository locks.
+The pilot rechecks both heads, but cannot guarantee an atomic Git and database snapshot.
+Private-only edits preserve the case. A public edit hides the case. Restoring identical public bytes
+on the same page can restore the same pending case within its original window. No public action follows.
+Seven days after intake the case leaves the queue.
+The test CLI command `spam_review purge` previews cleanup. With `--execute` it deletes expired cases,
+including their audit fields and reporter tokens. The pilot runs no scheduler.
+
+The repeated-links hint examines the first 16,384 characters and recent public page creation in that wiki.
+It runs for both new and established publishers. It never selects or suppresses cases.
+The six labeled examples include a benign documentation page with repeated links and an isolated promotion.
+The hint flags two of three review examples and one of three allowed examples.
+These examples test the rule and its limitations. They cannot estimate real-world accuracy.
+
+### Offline link placement experiment
+
+The public mirror keeps a single snapshot. An earlier report would be a poor substitute for a public revision history.
+A comparison could reveal another report even after its author withdrew it.
+The experiment in `tests/spam_placement.py` accepts pairs of synthetic, stripped bodies in memory.
+It never looks up a past revision, stores a host, or changes the editor queue.
+
+The experiment counts explicit Markdown links in top-level paragraphs.
+It groups links by host and counts distinct paths, ignoring queries and fragments.
+It flags a new cluster of three paths on one host within a paragraph.
+It also flags two hosts whose clusters of two or more paths shift into the first paragraph.
+Missing bodies, bodies over 16,384 characters and pages without prose produce an insufficient result.
+A quiet result says only that neither rule matched.
+
+The suite compares three rules on the same twelve examples in `tests/spam_placement_cases.json`.
+Each group has three examples. The existing hint uses one recent page throughout.
+The middle column of results isolates the effect of parsing Markdown and counting clusters without history.
+
+| Synthetic examples | Existing hint | Paragraph rule on latest text | Paired revisions |
+| --- | ---: | ---: | ---: |
+| New publisher, review warranted | 1/3 | 2/3 | 2/3 |
+| Established publisher, review warranted | 1/3 | 2/3 | 2/3 |
+| New publisher, allowed links flagged | 2/3 | 0/3 | 0/3 |
+| Established publisher, allowed links flagged | 3/3 | 2/3 | 1/3 |
+
+Both paragraph rules caught four of six review cases and missed two isolated promotions.
+The earlier revision helped only with a preexisting documentation index. Both rules flagged a new documentation paragraph.
+These constructed cases do not justify keeping history. Test more benign edits before considering a queue change.
+
+The integration suite also compares anonymous search results and both public agent indexes byte for byte
+before a report, after intake and after a private decision.
+An offline test consumer independently reads the anonymous page API at each stage.
+It sends the title and content to a local mock and checks the exact input, the full API response and private markers.
+A public edit must change the input. This test checks the embedding boundary without invoking a model or live service.

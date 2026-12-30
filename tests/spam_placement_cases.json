@@ -1,0 +1,62 @@
+[
+  {
+    "case": "added offers", "publisher": "new", "label": "review",
+    "before": "Community guide.",
+    "after": "Community guide. [Buy](https://shop.invalid/a) [Offer](https://shop.invalid/b) [Deal](https://shop.invalid/c)"
+  },
+  {
+    "case": "offers moved to lead", "publisher": "new", "label": "review",
+    "before": "Project overview.\n\n[A](https://a.invalid/1) [B](https://a.invalid/2)\n\n[C](https://b.invalid/1) [D](https://b.invalid/2)",
+    "after": "[A](https://a.invalid/1) [B](https://a.invalid/2) [C](https://b.invalid/1) [D](https://b.invalid/2)\n\nProject overview."
+  },
+  {
+    "case": "single inserted promotion", "publisher": "new", "label": "review",
+    "before": "Getting started.",
+    "after": "[Offer](https://shop.invalid/promo) Getting started."
+  },
+  {
+    "case": "citation list", "publisher": "new", "label": "allowed",
+    "before": "Guide.",
+    "after": "Guide.\n\n- [A](https://docs.invalid/a)\n- [B](https://docs.invalid/b)\n- [C](https://docs.invalid/c)"
+  },
+  {
+    "case": "reordered sections", "publisher": "new", "label": "allowed",
+    "before": "Install.\n\n[Build](https://docs.invalid/build) [Run](https://docs.invalid/run)",
+    "after": "[Run](https://docs.invalid/run) [Build](https://docs.invalid/build)\n\nInstall."
+  },
+  {
+    "case": "anchor variants", "publisher": "new", "label": "allowed",
+    "before": "Manual.",
+    "after": "[A](https://docs.invalid/book#a) [B](https://docs.invalid/book#b) [C](https://docs.invalid/book#c)"
+  },
+  {
+    "case": "promotion on an older page", "publisher": "established", "label": "review",
+    "before": "Resources.\n\nStart here.",
+    "after": "Resources.\n\n[A](https://OUT.invalid/x) [B](https://out.invalid./y) [C](https://out.invalid/z)"
+  },
+  {
+    "case": "second publisher moved to lead", "publisher": "established", "label": "review",
+    "before": "Overview.\n\n[A](https://x.invalid/1) [B](https://x.invalid/2) [C](https://y.invalid/1) [D](https://y.invalid/2)",
+    "after": "[A](https://x.invalid/1) [B](https://x.invalid/2) [C](https://y.invalid/1) [D](https://y.invalid/2)\n\nOverview."
+  },
+  {
+    "case": "one referral changed", "publisher": "established", "label": "review",
+    "before": "[Guide](https://guide.invalid)",
+    "after": "[Guide](https://shop.invalid/special)"
+  },
+  {
+    "case": "new documentation paragraph", "publisher": "established", "label": "allowed",
+    "before": "Manual.",
+    "after": "Manual. [API](https://docs.invalid/api) [SDK](https://docs.invalid/sdk) [CLI](https://docs.invalid/cli)"
+  },
+  {
+    "case": "existing index moved down", "publisher": "established", "label": "allowed",
+    "before": "[A](https://docs.invalid/a) [B](https://docs.invalid/b) [C](https://docs.invalid/c)",
+    "after": "Introduction.\n\n[A](https://docs.invalid/a) [B](https://docs.invalid/b) [C](https://docs.invalid/c)"
+  },
+  {
+    "case": "literal examples", "publisher": "established", "label": "allowed",
+    "before": "Examples.",
+    "after": "Examples.\n\n~~~md\n[A](https://docs.invalid/a) [B](https://docs.invalid/b) [C](https://docs.invalid/c)\n~~~"
+  }
+]

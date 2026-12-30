@@ -1090,6 +1090,7 @@ a:focus-visible + .peek-trigger, .peek-trigger:focus-visible { width: 16px; opac
     <article class="article">
       {{ rendered_html | safe }}
     </article>
+    {% if spam_report_token|default(false) %}{% include "_spam_report.html" %}{% endif %}
     {% if page and page.id %}{% include "_annotations.html" %}{% endif %}
 
     {% if backlinks %}
