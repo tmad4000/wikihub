@@ -313,6 +313,16 @@ A shared hourly bucket limits each reporter to ten attempts. A case groups every
 page ID and revision. The queue orders cases by insertion and never displays counts, excerpts or reporter IDs.
 Case-specific keyed tokens identify duplicate reporters. Keep the test secret stable during each run.
 
+After the server verifies the public target, intake uses the same three SQL statements for each attempt.
+The first conditionally creates the case. The second reads its ID. The third adds a reporter only while the case
+is open and unexpired. Duplicate attempts skip sequence allocation and preserve the original deadline.
+PostgreSQL uses the default READ COMMITTED isolation level. The expiry check uses the database clock after lock waits.
+A retained expired case rejects new reports. After purge, a new report can open a fresh case.
+The tests compare SQL structure, response bytes and stable headers across first, repeat, additional, decided
+and expired reports. They also race a report against a decision by the same editor in both orders.
+This design removes a conditional database round trip. It does not guarantee constant response times.
+Lock waits, actual writes, quota checks and ineligible targets can still take different amounts of time.
+
 The reader receives a signed token for the current account, page and public content. It expires after 15 minutes.
 The private case uses a separate keyed revision over the wiki ID, page ID and public bytes.
 The review tables never store the source hash. The server validates the indexed hash against the source blob,
@@ -365,5 +375,7 @@ The earlier revision helped only with a preexisting documentation index. Both ru
 These constructed cases do not justify keeping history. Test more benign edits before considering a queue change.
 
 The integration suite also compares anonymous search results and both public agent indexes byte for byte
-before a report, after intake and after a private decision. This checks the exported inputs only.
-It does not exercise a downstream embedding service.
+before a report, after intake and after a private decision.
+An offline test consumer independently reads the anonymous page API at each stage.
+It sends the title and content to a local mock and checks the exact input, the full API response and private markers.
+A public edit must change the input. This test checks the embedding boundary without invoking a model or live service.

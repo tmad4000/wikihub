@@ -13,6 +13,7 @@ import click
 from flask import Blueprint, current_app, jsonify, render_template, request
 from flask_login import current_user
 from itsdangerous import BadData, URLSafeTimedSerializer
+from sqlalchemy import func, literal, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app import db, rate_limit
@@ -201,17 +202,42 @@ def report():
             return receipt
         page, wiki, _ = target
         now = utcnow()
-        case = ReportCase.query.filter_by(wiki_id=wiki.id, page_id=page.id, revision=revision).first()
-        if case is None:
-            case = ReportCase(wiki_id=wiki.id, page_id=page.id, revision=revision,
-                              opened_at=now, expires_at=now + timedelta(days=7))
-            db.session.add(case)
-            db.session.flush()
-        if case.outcome is None and case.expires_at > now:
-            db.session.execute(insert(Reporter).values(
-                case_id=case.id, token=_key(case.id, actor)).on_conflict_do_nothing())
+        _record_attempt(wiki.id, page.id, revision, actor, now)
         db.session.commit()
     return receipt
+
+
+def _record_attempt(wiki_id, page_id, revision, actor, now):
+    """Keep the same three statements for every verified, eligible target.
+
+    The caller holds the page lock. Avoid an UPDATE or a conflicting case
+    lock here: a reviewer can already hold NO KEY UPDATE while waiting for
+    the page. A reporter FK check takes a compatible KEY SHARE lock.
+    """
+    cases = ReportCase.__table__
+    reporters = Reporter.__table__
+    key = dict(wiki_id=wiki_id, page_id=page_id, revision=revision)
+    lookup = select(cases.c.id).filter_by(**key)
+    # Skip sequence allocation on duplicates. A gap per attempt would let
+    # editors infer report volume from the queue cursor.
+    candidate = select(literal(wiki_id), literal(page_id), literal(revision),
+                       literal(now), literal(now + timedelta(days=7))).where(~lookup.exists())
+    db.session.execute(insert(cases).from_select(
+        ["wiki_id", "page_id", "revision", "opened_at", "expires_at"], candidate
+    ).on_conflict_do_nothing(index_elements=list(key)))
+
+    # READ COMMITTED takes a fresh snapshot. An expired case can disappear
+    # during purge. A missing ID still follows the same empty insert path.
+    case_id = db.session.scalar(lookup)
+    token = _key(case_id, actor)
+    pending = select(cases.c.id, literal(token)).where(
+        cases.c.id == literal(case_id, type_=cases.c.id.type),
+        cases.c.outcome.is_(None),
+        cases.c.expires_at > func.clock_timestamp(),
+    )
+    db.session.execute(insert(reporters).from_select(
+        ["case_id", "token"], pending
+    ).on_conflict_do_nothing())
 
 
 @review_bp.get("/")

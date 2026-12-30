@@ -289,6 +289,116 @@ class PrivateReview(unittest.TestCase):
         self.assertEqual(len(second["items"]), 1)
         self.assertIsNone(second["after"])
 
+    def test_valid_intake_has_one_statement_shape_and_receipt(self):
+        from sqlalchemy import event
+        from app.models import utcnow
+        from app.spam_review import Reporter, ReportCase
+
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if "private_spam_" in statement:
+                statements.append(" ".join(statement.split()))  # Never record parameters.
+
+        def submit(actor):
+            statements.clear()
+            response = self.post(actor)
+            headers = sorted((name.lower(), value) for name, value in response.headers
+                             if name.lower() not in ("date", "set-cookie"))
+            return tuple(statements), response.status_code, response.data, headers
+
+        with self.app.app_context():
+            engine = self.db.engine
+        event.listen(engine, "before_cursor_execute", capture)
+        self.addCleanup(event.remove, engine, "before_cursor_execute", capture)
+        first = submit("reader")
+        shape, status, body, _ = first
+        self.assertEqual((status, json.loads(body)), (202, {"received": True}))
+        self.assertEqual([s.split()[0] for s in shape], ["INSERT", "SELECT", "INSERT"])
+        self.assertTrue(shape[0].startswith("INSERT INTO private_spam_cases"))
+        self.assertTrue(shape[2].startswith("INSERT INTO private_spam_reporters"))
+        with self.app.app_context():
+            original = ReportCase.query.one()
+            expiry = original.expires_at
+            first_id = original.id
+        self.assertEqual(submit("reader"), first)
+        self.assertEqual(submit("other"), first)
+        case = self.queue()[0]
+        decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="permitted")
+        self.assertEqual(self.post("editor", "decide", decision).status_code, 200)
+        self.assertEqual(submit("editor"), first)
+        with self.app.app_context():
+            row = ReportCase.query.one()
+            self.assertEqual((row.expires_at, row.outcome, Reporter.query.count()), (expiry, "permitted", 2))
+
+        self.replace_page("A different public revision")
+        self.assertEqual(submit("reader"), first)
+        with self.app.app_context():
+            row = ReportCase.query.filter_by(revision=self.payload["revision"]).one()
+            self.assertEqual(row.id, first_id + 1)  # Duplicates did not consume visible IDs.
+            row.expires_at = expired = utcnow()
+            self.db.session.commit()
+        self.assertEqual(submit("other"), first)
+        with self.app.app_context():
+            row = ReportCase.query.filter_by(revision=self.payload["revision"]).one()
+            self.assertEqual((row.expires_at, Reporter.query.count()), (expired, 3))
+
+    def test_editor_report_and_decision_serialize_in_either_order(self):
+        from threading import Event
+        from flask import request
+        from sqlalchemy import event
+        from app.spam_review import Reporter, ReportCase, _key
+
+        with self.app.app_context():
+            engine = self.db.engine
+
+        def race(first, second, decision):
+            # Pause after the leader has locked the page. Let the second
+            # connection reach its locking read before releasing the leader.
+            locked, competing = Event(), Event()
+            backends = {}
+            writes = {"report": "INSERT INTO private_spam_cases", "decide": "UPDATE private_spam_cases"}
+
+            def coordinate(conn, cursor, statement, parameters, context, executemany):
+                action = request.path.rsplit("/", 1)[-1]
+                if action == first and statement.startswith(writes[first]):
+                    backends[first] = cursor.connection.get_backend_pid()
+                    locked.set()
+                    self.assertTrue(competing.wait(10))
+                elif action == second and "FOR UPDATE OF pages" in statement:
+                    backends[second] = cursor.connection.get_backend_pid()
+                    competing.set()
+
+            payloads = {"report": None, "decide": decision}
+            event.listen(engine, "before_cursor_execute", coordinate)
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    leading = pool.submit(self.post, "editor", first, payloads[first])
+                    self.assertTrue(locked.wait(10))
+                    trailing = pool.submit(self.post, "editor", second, payloads[second])
+                    replies = {first: leading.result(timeout=15), second: trailing.result(timeout=15)}
+            finally:
+                event.remove(engine, "before_cursor_execute", coordinate)
+            self.assertNotEqual(backends[first], backends[second])
+            return replies
+
+        for first, second in (("report", "decide"), ("decide", "report")):
+            with self.subTest(first=first):
+                self.replace_page("Public revision for " + first)
+                self.assertEqual(self.post("reader").status_code, 202)
+                case = self.queue()[0]
+                decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
+                replies = race(first, second, decision)
+                self.assertEqual(replies["report"].status_code, 202)
+                self.assertEqual(replies["decide"].status_code, 409 if first == "report" else 200)
+                with self.app.app_context():
+                    row = self.db.session.get(ReportCase, case["case_id"])
+                    token = _key(row.id, self.ids["editor"])
+                    reported = self.db.session.get(Reporter, (row.id, token)) is not None
+                    self.assertEqual(reported, first == "report")
+                    self.assertEqual(row.outcome, None if reported else "reviewed")
+                    self.assertEqual(row.editor_id, None if reported else self.ids["editor"])
+
     def test_parallel_duplicates_and_brigades(self):
         from app.spam_review import Reporter, ReportCase
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -376,6 +486,46 @@ class PrivateReview(unittest.TestCase):
         decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
         self.assertEqual(self.post("editor", "decide", decision).status_code, 200)
         self.assertEqual(snapshot(), before)
+
+    def test_embedding_input_stays_public_through_review(self):
+        from unittest.mock import Mock
+        from app.spam_review import Reporter, ReportCase
+
+        # Offline consumer of the anonymous page API. Capture exactly what a
+        # title + content embedder receives. Never call a model or reuse a cache.
+        embed = Mock()
+        path = "/api/v1/wikis/writer/example/pages/" + self._testMethodName + ".md"
+
+        def ingest():
+            response = self.app.test_client().get(path, headers={"Cache-Control": "no-cache"})
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("SecretCanary", response.text)
+            page = response.json
+            self.assertEqual(page["visibility"], "public")
+            embed(page["title"] + " " + page["content"])
+            return response.data
+
+        self.replace_page("PublicCanary\n<!-- private -->SecretCanary<!-- /private -->")
+        initial = ingest()
+        self.assertIn("PublicCanary", embed.call_args.args[0])
+        self.assertEqual(self.post().status_code, 202)
+        case = self.queue()[0]
+        with self.app.app_context():
+            markers = (case["revision"], ReportCase.query.one().revision, Reporter.query.one().token)
+        self.assertEqual(ingest(), initial)
+        decision = dict(case_id=case["case_id"], revision=case["revision"], outcome="reviewed")
+        self.assertEqual(self.post("editor", "decide", decision).status_code, 200)
+        self.assertEqual(ingest(), initial)
+        self.assertEqual(embed.call_args_list, [embed.call_args_list[0]] * 3)
+        for marker in markers:
+            self.assertNotIn(marker.encode(), initial)
+
+        # A real public change must reach the consumer, even after a decision.
+        self.replace_page("UpdatedCanary\n<!-- private -->SecretCanary<!-- /private -->")
+        self.assertNotEqual(ingest(), initial)
+        self.assertEqual(embed.call_count, 4)
+        self.assertIn("UpdatedCanary", embed.call_args.args[0])
+        self.assertNotEqual(embed.call_args, embed.call_args_list[0])
 
     def test_public_state_and_decision(self):
         from app.discovery import discoverable_wiki_ids
