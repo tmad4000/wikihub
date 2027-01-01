@@ -35,6 +35,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install -r requirements.txt
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: python -IS tests/test_notice_policy.py
+      - run: python tests/test_notice_pilot.py
       - run: python tests/test_gunicorn_runtime.py
       - run: python tests/test_directory_scaling.py
       - run: python tests/test_reader_scaling.py
